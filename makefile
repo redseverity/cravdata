@@ -1,28 +1,18 @@
-NAME = cravdata
-BUILD_DIR = build
-OUT = $(BUILD_DIR)/$(NAME)
-
-SRC = \
-src/main.c \
-src/cli/args.c \
-src/cli/router.c \
-src/cli/input.c \
-src/cli/validate.c \
-src/utils/utils.c \
-src/settings/settings.c \
-src/ui/ui_settings.c \
-src/ui/ui_help.c \
-
-CC = gcc
-CFLAGS = -Wall -Wextra -Iinclude -std=c99 -O3 -march=native
-
-.PHONY: build start clean
-
+CARGO ?= cargo
+PROFILE ?= release
+BIN := target/$(PROFILE)/cravdata
+.PHONY: build start clean test lint fmt-check debug
+build:
+	$(CARGO) build --profile $(PROFILE)
+start: build
+	./$(BIN) --help
+debug:
+	$(CARGO) build
+test:
+	$(CARGO) test
+lint:
+	$(CARGO) clippy --all-targets --all-features -- -D warnings
+fmt-check:
+	$(CARGO) fmt --all -- --check
 clean:
-	rm -rf $(BUILD_DIR)
-
-build: $(OUT)
-
-$(OUT): $(SRC)
-	mkdir -p $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(SRC) -o $(OUT)
+	$(CARGO) clean

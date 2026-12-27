@@ -1,71 +1,67 @@
 # cravdata
 
-**cravdata** — CPU‑bound brute‑force & cryptographic analysis toolkit
+Projeto de estudo focado em operações CPU-bound, geração de candidatos e experimentos criptográficos offline em ambientes controlados.
 
-The project is now focused on **CPU‑intensive brute‑force operations**, targeting:
+> Uso exclusivo em laboratórios próprios, CTFs e avaliações explicitamente autorizadas.
 
-* Hash analysis and cracking
-* Password‑protected files
-* Cryptographic keyspace exploration
-* Offline security research scenarios
+## Estado atual
 
-Unlike traditional tools that rely purely on static wordlists, cravdata emphasizes **dynamic candidate generation** and deterministic keyspace traversal optimized for CPU performance.
+Esta revisão migra a camada funcional existente de CLI/configuração de C para Rust. O código C anterior implementava roteamento, parsing, validação e exibição de configurações; **não continha motor de geração, verificação de hashes ou análise de arquivos**. A migração preserva o comportamento implementado sem declarar um motor inexistente.
 
-Built for authorized pentests, CTFs, and security labs — modular, efficient, and designed for responsible use.
+## Requisitos e build
 
----
+Rust stable e Cargo (edition 2024).
 
-## 🛠 Build & Run
-
-The project uses a `Makefile` for compilation and execution.
-
-### Build
-
-```bash
+~~~bash
+cargo build --release
+cargo run --release -- --help
 make build
-```
-
-### Start
-
-```bash
 make start
-```
-
-### Clean
-
-```bash
+make test
+make lint
+make fmt-check
 make clean
-```
+~~~
 
-The compiled binary is generated at:
+Binário: target/release/cravdata.
 
-```
-build/cravdata
-```
+## Interface
 
-You may also run it directly:
+~~~text
+cravdata [options]
+cravdata hash [options] <target_hash>
+cravdata file [options] <target_file>
+~~~
 
-```bash
-./build/cravdata
-```
+| Opção | Descrição | Padrão / limite |
+|---|---|---|
+| -m, --min | Comprimento mínimo | 1; 1–1000 |
+| -x, --max | Comprimento máximo | 3; 1–1000 |
+| -t, --threads | Número de threads | 1; 1–256 |
+| -c, --charset | Conjunto de caracteres | obrigatório |
+| -v, --verbose | Exibe configurações | desativado |
+| -h, --help | Ajuda do modo | — |
+| -1, --md5 | Tipo MD5 | somente hash |
 
----
+Exemplos de parsing/configuração:
 
-## 🔧 Scope
+~~~bash
+./target/release/cravdata --charset abc --verbose
+./target/release/cravdata hash --md5 --charset abc 098f6bcd4621d373cade4e832627b4f6
+./target/release/cravdata file --min 1 --max 4 --charset abc ./sample.enc
+~~~
 
-cravdata is designed for:
+Esses comandos validam e configuram a CLI; **não executam** cracking nem descriptografam arquivos.
 
-* Offline brute‑force research
-* Hash verification workflows
-* Controlled cryptographic experiments
-* Security lab environments
+## Qualidade
 
-It is not intended for network‑bound directory enumeration anymore.
-The focus is now purely computational.
+~~~bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+cargo build --release
+~~~
 
----
+O crate proíbe unsafe no código da aplicação. Usa ownership, Option, Result e validação centralizada; não há dependências externas nesta etapa.
 
-> This tool must only be used in authorized environments.
-> Unauthorized usage against third‑party systems is illegal.
-
----
+Consulte docs/ para arquitetura, CLI, desenvolvimento e roadmap.
