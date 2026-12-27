@@ -54,7 +54,9 @@ pub fn run_benchmark(config: &EngineConfig) -> Result<BenchmarkReport, EngineErr
             let start = u128::from(iterations) * worker as u128 / workers as u128;
             let end = u128::from(iterations) * (worker + 1) as u128 / workers as u128;
             handles.push(scope.spawn(move || {
-                (start..end).fold(0_u64, |state, index| state ^ mix64(index as u64))
+                (start..end)
+                    .take_while(|_| !crate::cancellation::is_requested())
+                    .fold(0_u64, |state, index| state ^ mix64(index as u64))
             }));
         }
         handles.into_iter().try_fold(0_u64, |combined, handle| {
@@ -64,6 +66,11 @@ pub fn run_benchmark(config: &EngineConfig) -> Result<BenchmarkReport, EngineErr
                 .map_err(|_| EngineError::WorkerPanicked)
         })
     })?;
+    if crate::cancellation::is_requested() {
+        return Err(EngineError::Invalid(
+            "operation interrupted by the user".into(),
+        ));
+    }
     Ok(BenchmarkReport {
         keyspace_size: space.size(),
         iterations,

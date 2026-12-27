@@ -13,12 +13,12 @@ pub fn help(mode: Mode) -> String {
         Mode::Hash => (
             "Cravdata - Offline Hash Search",
             "Usage:\n  cravdata hash --algorithm sha256 --charset abc123 --min 1 --max 8 [options] TARGET_DIGEST\n\nSupported direct digests: md5, sha1, sha224, sha256, sha384, sha512. PBKDF2 variants require --salt and --rounds. Encoded bcrypt, scrypt and Argon2 hashes are also supported.\n",
-            "      --checkpoint <path>  Save and resume hash-search progress\n  -a, --algorithm <name>   Select digest or password-hash algorithm\n      --salt <hex>         PBKDF2 salt (required for PBKDF2)\n      --rounds <count>     PBKDF2 iterations (1-10000000)\n",
+            "      --checkpoint <path>  Save and resume hash-search progress\n  -a, --algorithm <name>   Select digest or password-hash algorithm\n      --salt <hex>         PBKDF2 salt (required for PBKDF2)\n      --rounds <count>     PBKDF2 iterations (1-10000000)\n      --memory-budget-mib N Memory budget for memory-hard hashes (128-65536 MiB)\n",
         ),
         Mode::File => (
             "Cravdata - Offline Protected File Search",
             "Usage:\n  cravdata file --charset abc123 --min 1 --max 8 [options] TARGET_FILE\n\nThe format is detected automatically. Supported backends: ZIP and supported archives through libarchive, RAR through optional unrar, 7z through native Rust AES-256, PDFs through native qpdf, and encrypted Office documents through optional msoffcrypto-tool.\n",
-            "      --checkpoint <path>  Save and resume file-search progress\n",
+            "      --checkpoint <path>  Save and resume file-search progress\n      --max-file-size-mib N Maximum input file size (0 = unlimited; default 2048 MiB)\n      --max-archive-entries N Maximum archive entry count\n      --max-entry-size-mib N Maximum expanded entry size\n      --max-expanded-size-mib N Maximum total expanded size\n      --validator-timeout-secs N Per-validator timeout\n      --memory-budget-mib N File worker memory/concurrency budget\n",
         ),
         Mode::Default => (
             "Cravdata - CPU Keyspace Benchmark",
@@ -40,6 +40,24 @@ pub fn settings(settings: &Settings) -> String {
         settings.threads,
         settings.charset.as_deref().unwrap_or("").chars().count()
     );
+    output.push_str(&format!(
+        "Memory budget (MiB): {}\n",
+        settings.resources.memory_budget_mib
+    ));
+    if settings.mode == Mode::File {
+        output.push_str(&format!(
+            "Maximum input file (MiB): {}\nMaximum archive entries: {}\nMaximum expanded entry (MiB): {}\nMaximum expanded total (MiB): {}\nValidator timeout (seconds): {}\n",
+            if settings.resources.max_input_file_bytes == 0 {
+                "unlimited".to_owned()
+            } else {
+                (settings.resources.max_input_file_bytes / (1024 * 1024)).to_string()
+            },
+            settings.resources.max_archive_entries,
+            settings.resources.max_entry_uncompressed_bytes / (1024 * 1024),
+            settings.resources.max_total_uncompressed_bytes / (1024 * 1024),
+            settings.resources.validator_timeout_secs,
+        ));
+    }
     if settings.mode == Mode::Hash {
         output.push_str(&format!("Algorithm: {}\n", settings.hash.algorithm));
         if let Some(salt) = settings.hash.salt.as_deref() {

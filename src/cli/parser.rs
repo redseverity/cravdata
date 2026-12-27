@@ -78,6 +78,34 @@ where
             "-n" | "--iterations" if mode == Mode::Default => {
                 settings.iteration_limit = unsigned(&mut args, inline, &flag)?
             }
+            "--max-file-size-mib" if mode == Mode::File => {
+                settings.resources.max_input_file_bytes =
+                    unsigned_allow_zero(&mut args, inline, &flag)?
+                        .checked_mul(1024 * 1024)
+                        .ok_or("file-size limit overflow")?;
+            }
+            "--max-archive-entries" if mode == Mode::File => {
+                settings.resources.max_archive_entries = unsigned(&mut args, inline, &flag)?;
+            }
+            "--max-entry-size-mib" if mode == Mode::File => {
+                settings.resources.max_entry_uncompressed_bytes =
+                    unsigned(&mut args, inline, &flag)?
+                        .checked_mul(1024 * 1024)
+                        .ok_or("entry-size limit overflow")?;
+            }
+            "--max-expanded-size-mib" if mode == Mode::File => {
+                settings.resources.max_total_uncompressed_bytes =
+                    unsigned(&mut args, inline, &flag)?
+                        .checked_mul(1024 * 1024)
+                        .ok_or("expanded-size limit overflow")?;
+            }
+            "--validator-timeout-secs" if mode == Mode::File => {
+                settings.resources.validator_timeout_secs = unsigned(&mut args, inline, &flag)?;
+            }
+            "--memory-budget-mib" if matches!(mode, Mode::File | Mode::Hash) => {
+                settings.resources.memory_budget_mib =
+                    integer(&mut args, inline, &flag, 128, 65_536)?;
+            }
             "--checkpoint" if matches!(mode, Mode::Hash | Mode::File) => {
                 settings.checkpoint_path = Some(string(&mut args, inline, &flag)?)
             }
@@ -150,6 +178,16 @@ fn integer<I: Iterator<Item = String>>(
     }
     Ok(number)
 }
+fn unsigned_allow_zero<I: Iterator<Item = String>>(
+    args: &mut Peekable<I>,
+    inline: Option<String>,
+    flag: &str,
+) -> Result<u64, String> {
+    take(args, inline, flag)?
+        .parse::<u64>()
+        .map_err(|_| format!("invalid integer for {flag}"))
+}
+
 fn unsigned<I: Iterator<Item = String>>(
     args: &mut Peekable<I>,
     inline: Option<String>,
@@ -241,6 +279,77 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn parses_configurable_file_resource_limits() {
+        let CliAction::Run(value) = parse([
+            "file",
+            "--charset",
+            "ab",
+            "--max-file-size-mib",
+            "512",
+            "--max-archive-entries",
+            "25000",
+            "--max-entry-size-mib",
+            "128",
+            "--max-expanded-size-mib",
+            "512",
+            "--validator-timeout-secs",
+            "45",
+            "--memory-budget-mib",
+            "512",
+            "sample.zip",
+        ])
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(value.resources.max_input_file_bytes, 512 * 1024 * 1024);
+        assert_eq!(value.resources.max_archive_entries, 25_000);
+        assert_eq!(
+            value.resources.max_entry_uncompressed_bytes,
+            128 * 1024 * 1024
+        );
+        assert_eq!(
+            value.resources.max_total_uncompressed_bytes,
+            512 * 1024 * 1024
+        );
+        assert_eq!(value.resources.validator_timeout_secs, 45);
+        assert_eq!(value.resources.memory_budget_mib, 512);
+    }
+
+    #[test]
+    fn accepts_unlimited_input_file_size() {
+        let CliAction::Run(settings) = parse([
+            "file",
+            "--charset",
+            "ab",
+            "--max-file-size-mib",
+            "0",
+            "sample.zip",
+        ])
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(settings.resources.max_input_file_bytes, 0);
+        assert!(settings.resources.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_inconsistent_file_resource_limits() {
+        assert!(
+            parse([
+                "file",
+                "--charset",
+                "ab",
+                "--max-entry-size-mib",
+                "512",
+                "--max-expanded-size-mib",
+                "128",
+                "sample.zip",
+            ])
+            .is_err()
+        );
+    }
+
     #[test]
     fn rejects_pdf_subcommand() {
         assert!(parse(["pdf", "--charset", "ab", "doc.pdf"]).is_err());

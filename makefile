@@ -1,7 +1,7 @@
 CARGO ?= cargo
 PROFILE ?= release
 BIN := target/$(PROFILE)/cravdata
-.PHONY: build start clean test lint fmt-check debug quality
+.PHONY: build start clean test lint fmt-check debug quality bench
 build:
 	$(CARGO) build --locked --profile $(PROFILE)
 start: build
@@ -17,3 +17,6 @@ fmt-check:
 quality: fmt-check test lint build
 clean:
 	$(CARGO) clean
+
+bench:
+	cargo bench --locked --bench throughput

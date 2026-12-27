@@ -9,8 +9,12 @@ permissions:
 
 jobs:
   quality:
-    name: Build, test, format and lint
-    runs-on: ubuntu-latest
+    name: Build, test, format and lint (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -21,7 +25,7 @@ jobs:
       - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes build-essential clang cmake libclang-dev libarchive-dev libacl1-dev libb2-dev libzstd-dev liblz4-dev libxml2-dev libssl-dev zlib1g-dev libbz2-dev liblzma-dev qpdf ghostscript p7zip-full libreoffice-calc python3-uno
+          sudo apt-get install --yes build-essential clang cmake util-linux pkg-config libclang-dev libarchive-dev libacl1-dev libb2-dev libzstd-dev liblz4-dev libxml2-dev libssl-dev zlib1g-dev libbz2-dev liblzma-dev qpdf ghostscript p7zip-full libreoffice-calc python3-uno unrar
       - name: Install optional Python validators
         run: |
           python3 -m venv .venv
@@ -31,7 +35,43 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run tests
         run: cargo test --locked --all-targets
-      - name: Build release binary
-        run: cargo build --locked --release
+      - name: Build release binaries
+        run: cargo build --locked --release --bins
+      - name: Compile reproducible benchmarks
+        run: cargo bench --locked --bench throughput --no-run
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  debian-compatibility:
+    name: Debian 12 compatibility
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    steps:
+      - name: Enable Debian contrib and non-free packages
+        run: |
+          sed -i 's/Components: main/Components: main contrib non-free non-free-firmware/g' /etc/apt/sources.list.d/debian.sources
+          apt-get update
+      - name: Install native dependencies
+        run: |
+          apt-get install --yes git build-essential clang cmake curl ca-certificates util-linux pkg-config libclang-dev libarchive-dev libacl1-dev libb2-dev libzstd-dev liblz4-dev libxml2-dev libssl-dev zlib1g-dev libbz2-dev liblzma-dev qpdf ghostscript p7zip-full libreoffice-calc python3-uno python3-venv unrar
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install optional Python validators
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check -r requirements-optional.txt
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run tests
+        run: cargo test --locked --all-targets
+      - name: Build release binaries
+        run: cargo build --locked --release --bins
+      - name: Compile reproducible benchmarks
+        run: cargo bench --locked --bench throughput --no-run
       - name: Run Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings

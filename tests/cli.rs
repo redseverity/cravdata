@@ -1,6 +1,6 @@
 use std::{
     fs,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 fn cravdata(args: &[&str]) -> Output {
@@ -224,9 +224,10 @@ fn encrypted_rar_fixtures_are_supported_when_unrar_has_rar5_support() {
         include_bytes!("fixtures/rar/encrypted-rar5-data.rar").as_slice(),
         include_bytes!("fixtures/rar/encrypted-rar5-headers.rar").as_slice(),
     ];
-    if Command::new("unrar").output().is_err() {
-        return;
-    }
+    assert!(
+        Command::new("unrar").output().is_ok(),
+        "the CI environment must install the unrar backend so RAR fixtures are never silently skipped"
+    );
     let directory = std::env::temp_dir().join(format!("cravdata-rar-test-{}", std::process::id()));
     fs::create_dir_all(&directory).unwrap();
     for (index, fixture) in fixtures.iter().enumerate() {
@@ -237,10 +238,11 @@ fn encrypted_rar_fixtures_are_supported_when_unrar_has_rar5_support() {
             .arg(&archive)
             .output()
             .unwrap();
-        if capability.status.code() != Some(11) {
-            let _ = fs::remove_dir_all(directory);
-            return;
-        }
+        assert_eq!(
+            capability.status.code(),
+            Some(11),
+            "installed unrar must support the encrypted RAR5 fixture"
+        );
         let archive_path = archive.to_string_lossy().into_owned();
         let output = cravdata(&[
             "file",
@@ -608,4 +610,51 @@ finally:
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("ab23"));
     let _ = fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_stops_search_and_preserves_a_resumable_checkpoint() {
+    use std::{thread, time::Duration};
+    let checkpoint =
+        std::env::temp_dir().join(format!("cravdata-interrupt-{}.state", std::process::id()));
+    let checkpoint_text = checkpoint.to_string_lossy().into_owned();
+    let target = "00".repeat(32);
+    let child = Command::new(env!("CARGO_BIN_EXE_cravdata"))
+        .args([
+            "hash",
+            "--algorithm",
+            "sha256",
+            "--charset",
+            "abcdefghijklmnopqrstuvwxyz",
+            "--min",
+            "1",
+            "--max",
+            "10",
+            "--threads",
+            "1",
+            "--quiet",
+            "--checkpoint",
+            &checkpoint_text,
+            &target,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(250));
+    let signal = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(signal.success(), "SIGINT should be delivered to the child");
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("operation interrupted"));
+    assert!(
+        checkpoint.exists(),
+        "interrupted search must preserve a checkpoint"
+    );
+    let _ = fs::remove_file(&checkpoint);
+    let _ = fs::remove_file(format!("{}.lock", checkpoint.display()));
 }

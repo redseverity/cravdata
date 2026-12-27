@@ -14,51 +14,36 @@ pub enum CheckpointError {
 }
 
 pub struct CheckpointLock {
-    path: PathBuf,
     _file: File,
 }
 impl CheckpointLock {
     pub fn acquire(checkpoint: &Path) -> Result<Self, CheckpointError> {
+        use fs2::FileExt;
         let mut lock_path = checkpoint.as_os_str().to_os_string();
         lock_path.push(".lock");
         let path = PathBuf::from(lock_path);
-        let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let mut owner = String::new();
-                if File::open(&path)
-                    .and_then(|mut file| file.read_to_string(&mut owner))
-                    .is_ok()
-                {
-                    if let Ok(pid) = owner.trim().parse::<u32>() {
-                        #[cfg(target_os = "linux")]
-                        let alive = Path::new("/proc").join(pid.to_string()).exists();
-                        #[cfg(not(target_os = "linux"))]
-                        let alive = true;
-                        if !alive && fs::remove_file(&path).is_ok() {
-                            return Self::acquire(checkpoint);
-                        }
-                    }
-                }
-                return Err(CheckpointError::Busy);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        file.try_lock_exclusive().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                CheckpointError::Busy
+            } else {
+                CheckpointError::Io(error)
             }
-            Err(error) => return Err(CheckpointError::Io(error)),
-        };
-        let mut file = file;
-        if let Err(error) = writeln!(file, "{}", std::process::id()).and_then(|()| file.sync_all())
-        {
-            drop(file);
-            let _ = fs::remove_file(&path);
-            return Err(CheckpointError::Io(error));
-        }
-        Ok(Self { path, _file: file })
+        })?;
+        Ok(Self { _file: file })
     }
 }
 impl Drop for CheckpointLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = fs2::FileExt::unlock(&self._file);
     }
 }
+
 impl std::fmt::Display for CheckpointError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -165,19 +150,52 @@ pub fn load(
     Ok(next)
 }
 
+pub(crate) const fn exceeds_input_limit(size_bytes: u64, max_bytes: u64) -> bool {
+    max_bytes != 0 && size_bytes > max_bytes
+}
+
 pub fn file_fingerprint(path: &Path) -> Result<String, CheckpointError> {
+    file_fingerprint_with_limit(path, crate::limits::MAX_INPUT_FILE_BYTES)
+}
+
+pub fn file_fingerprint_with_limit(path: &Path, max_bytes: u64) -> Result<String, CheckpointError> {
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
+    if exceeds_input_limit(metadata.len(), max_bytes) {
+        return Err(CheckpointError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "target file exceeds the configured input-size ceiling",
+        )));
+    }
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
+    let mut total = 0_u64;
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
         }
+        total = total.checked_add(count as u64).ok_or_else(|| {
+            CheckpointError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "target file size overflow",
+            ))
+        })?;
+        if exceeds_input_limit(total, max_bytes) {
+            return Err(CheckpointError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "target file grew beyond the configured input-size ceiling",
+            )));
+        }
         hasher.update(&buffer[..count]);
     }
-    Ok(format!("{}:{}", metadata.len(), to_hex(&hasher.finalize())))
+    if total != metadata.len() || file.metadata()?.len() != total {
+        return Err(CheckpointError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "target file changed while its fingerprint was being calculated",
+        )));
+    }
+    Ok(format!("{}:{}", total, to_hex(&hasher.finalize())))
 }
 
 fn checksum(bytes: &[u8]) -> String {
@@ -229,6 +247,78 @@ mod tests {
         assert!(CheckpointLock::acquire(&path).is_ok());
         let _ = fs::remove_file(format!("{}.lock", path.display()));
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checkpoint_lock_is_enforced_by_the_operating_system() {
+        use std::process::Command;
+        let path = temp();
+        let lock = CheckpointLock::acquire(&path).unwrap();
+        let lock_path = format!("{}.lock", path.display());
+        let blocked = Command::new("flock")
+            .args(["-n", &lock_path, "true"])
+            .status()
+            .unwrap();
+        assert!(
+            !blocked.success(),
+            "a second process must not acquire the lock"
+        );
+        drop(lock);
+        let available = Command::new("flock")
+            .args(["-n", &lock_path, "true"])
+            .status()
+            .unwrap();
+        assert!(
+            available.success(),
+            "the OS lock must release after owner exit"
+        );
+        let mut crashed_owner = Command::new("flock")
+            .args(["-F", &lock_path, "sleep", "30"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        crashed_owner.kill().unwrap();
+        crashed_owner.wait().unwrap();
+        assert!(
+            CheckpointLock::acquire(&path).is_ok(),
+            "the OS must release a lock when its owner is killed"
+        );
+        let _ = fs::remove_file(lock_path);
+    }
+
+    #[test]
+    fn incomplete_temporary_checkpoint_does_not_replace_valid_state() {
+        let path = temp();
+        save(&path, "hash", "sha256:abc", 100, 40).unwrap();
+        let temporary = PathBuf::from(format!("{}.tmp.interrupted", path.display()));
+        fs::write(&temporary, b"partial checkpoint").unwrap();
+        assert_eq!(load(&path, "hash", "sha256:abc", 100).unwrap(), 40);
+        let _ = fs::remove_file(temporary);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn zero_input_limit_means_unlimited() {
+        assert!(!exceeds_input_limit(u64::MAX, 0));
+        assert!(exceeds_input_limit(
+            2 * 1024 * 1024 * 1024 + 1,
+            2 * 1024 * 1024 * 1024
+        ));
+        let path = temp();
+        fs::write(&path, b"small file").unwrap();
+        assert!(file_fingerprint_with_limit(&path, 0).is_ok());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn file_fingerprint_rejects_files_above_the_input_ceiling() {
+        let path = temp();
+        let file = File::create(&path).unwrap();
+        file.set_len(crate::limits::MAX_INPUT_FILE_BYTES + 1)
+            .unwrap();
+        assert!(file_fingerprint(&path).is_err());
+        let _ = fs::remove_file(path);
+    }
+
     #[test]
     fn file_fingerprint_changes_when_content_changes() {
         let path = temp();

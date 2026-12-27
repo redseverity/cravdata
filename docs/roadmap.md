@@ -10,7 +10,10 @@
 - libarchive encrypted ZIP/archive validation, unrar RAR validation, native sevenz-rust 7z validation, and native qpdf PDF validation.
 - Optional Office validation through msoffcrypto-tool.
 - Format signature detection and fail-closed rejection of unsupported, unreadable, or unencrypted inputs.
-- Bounded 120-second execution time for external PDF, 7z, and Office validators; timeouts abort the batch and preserve the checkpoint.
+- Configurable per-validator timeouts for RAR, Office, PDF, 7z, and libarchive; native validators use isolated workers with OS address-space limits and parent-side timeouts.
+- Input-size, archive-entry-count, per-entry expansion, aggregate expansion, and Office output ceilings to reduce archive-bomb and disk-exhaustion risk.
+- OS-backed exclusive checkpoint locks that release automatically after process exit, avoiding stale PID files and PID-reuse ambiguity.
+- Bounded RAR preflight and validation processes, plus automatic restart of a crashed persistent Office worker.
 - Reusable candidate buffers, streaming archive reads, and per-mode throughput reporting.
 - Versioned SHA-256-checksummed checkpoints, content fingerprints, atomic writes, sidecar locks, and resume validation.
 - `--version`, `--quiet`, `--verbose`, `--json`, and `--report-json`.
@@ -18,12 +21,11 @@
 
 ## Next improvements
 
-1. Benchmark the persistent Office worker implementation and replace per-candidate unrar process startup with an in-process or persistent backend where practical.
-2. Expand fixture-backed compatibility tests for additional RAR versions and encryption variants across supported distributions.
-3. Add optional Office integration fixtures covering the encryption schemes supported by msoffcrypto-tool.
-4. Add graceful cancellation so SIGINT can finish the active batch and persist progress immediately.
-5. Add structured tracing and benchmark baselines for candidate decoding, digest throughput, archive validation, and external validators.
-6. Evaluate additional hash formats only with explicit salt/parameter parsing and test vectors.
+1. Expand fixture-backed compatibility tests for additional RAR versions and encryption variants across supported distributions.
+2. Add optional Office integration fixtures covering more encryption schemes supported by msoffcrypto-tool.
+3. Collect benchmark baselines across CPU architectures, operating systems, and supported native-library versions; the reproducible harness is now available.
+4. Add independent Argon2 PHC vectors across all variants and versions, and broaden bcrypt edge-case coverage.
+5. Add structured tracing for worker lifecycle, timeout, resource-limit, and checkpoint-recovery events without logging candidate passwords.
 
 ## Deliberate constraints
 

@@ -1,6 +1,7 @@
 [package]
 name = "cravdata"
 version = "0.2.0"
+default-run = "cravdata"
 edition = "2024"
 rust-version = "1.85"
 description = "Parallel offline hash and protected-file password recovery for authorized testing"
@@ -11,7 +12,13 @@ readme = "README.md"
 name = "cravdata"
 path = "src/main.rs"
 
+[[bin]]
+name = "cravdata-file-worker"
+path = "src/bin/cravdata-file-worker.rs"
+
 [dependencies]
+ctrlc = "3.4"
+fs2 = "0.4"
 argon2 = "0.5"
 bcrypt = "0.17"
 digest = "0.10"
@@ -24,6 +31,10 @@ scrypt = "0.11"
 sevenz-rust = { version = "0.6.1", default-features = false, features = ["aes256", "compress"] }
 sha1 = "0.10"
 sha2 = "0.10"
+
+[[bench]]
+name = "throughput"
+harness = false
 
 [profile.release]
 opt-level = 3

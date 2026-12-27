@@ -15,6 +15,29 @@ pub struct Settings {
     pub checkpoint_path: Option<String>,
     pub hash: HashSettings,
     pub file: FileSettings,
+    pub resources: ResourceLimits,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceLimits {
+    pub max_input_file_bytes: u64,
+    pub max_archive_entries: u64,
+    pub max_entry_uncompressed_bytes: u64,
+    pub max_total_uncompressed_bytes: u64,
+    pub validator_timeout_secs: u64,
+    pub memory_budget_mib: usize,
+}
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_input_file_bytes: crate::limits::MAX_INPUT_FILE_BYTES,
+            max_archive_entries: crate::limits::MAX_ARCHIVE_ENTRIES,
+            max_entry_uncompressed_bytes: crate::limits::MAX_ENTRY_UNCOMPRESSED_BYTES,
+            max_total_uncompressed_bytes: crate::limits::MAX_TOTAL_UNCOMPRESSED_BYTES,
+            validator_timeout_secs: crate::limits::VALIDATOR_TIMEOUT_SECS,
+            memory_budget_mib: crate::limits::DEFAULT_MEMORY_BUDGET_MIB,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashSettings {
@@ -27,6 +50,25 @@ pub struct HashSettings {
 pub struct FileSettings {
     pub target_file: Option<String>,
 }
+impl ResourceLimits {
+    pub fn validate(&self) -> Result<(), String> {
+        if (self.max_input_file_bytes != 0
+            && !(1..=1_048_576 * 1024 * 1024).contains(&self.max_input_file_bytes))
+            || !(1..=1_000_000).contains(&self.max_archive_entries)
+            || !(1..=1_048_576 * 1024 * 1024).contains(&self.max_entry_uncompressed_bytes)
+            || !(1..=4_194_304 * 1024 * 1024).contains(&self.max_total_uncompressed_bytes)
+            || !(1..=86_400).contains(&self.validator_timeout_secs)
+            || !(128..=65_536).contains(&self.memory_budget_mib)
+        {
+            return Err("resource limits are outside supported safety bounds".into());
+        }
+        if self.max_entry_uncompressed_bytes > self.max_total_uncompressed_bytes {
+            return Err("--max-entry-size-mib cannot exceed --max-expanded-size-mib".into());
+        }
+        Ok(())
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -48,6 +90,7 @@ impl Default for Settings {
                 rounds: None,
             },
             file: FileSettings::default(),
+            resources: ResourceLimits::default(),
         }
     }
 }
@@ -92,6 +135,7 @@ impl Settings {
         if symbols.len() != count {
             return Err("charset contains duplicate Unicode symbols".into());
         }
+        self.resources.validate()?;
         if self.checkpoint_path.is_some() && !matches!(self.mode, Mode::Hash | Mode::File) {
             return Err("--checkpoint is only valid in hash and file modes".into());
         }

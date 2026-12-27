@@ -70,7 +70,7 @@ where
                 let mut count = 0_u128;
                 let mut candidate = String::with_capacity(space.max_len().saturating_mul(4));
                 for index in worker_start..worker_end {
-                    if stop_ref.load(Ordering::Relaxed) {
+                    if stop_ref.load(Ordering::Relaxed) || crate::cancellation::is_requested() {
                         break;
                     }
                     if !space.decode_into(index, &mut candidate) {

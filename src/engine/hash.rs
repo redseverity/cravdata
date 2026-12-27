@@ -1,9 +1,10 @@
-use digest::Digest;
-use password_hash::{PasswordHash, PasswordVerifier};
+use password_hash::PasswordHash;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::{candidate::CandidateSpace, checkpoint, executor::execute_batch, progress::Progress};
+mod verify;
+use verify::{decode_hex, digest_length, verify_candidate};
 
 #[derive(Debug, Clone)]
 pub struct HashSearchConfig {
@@ -17,6 +18,7 @@ pub struct HashSearchConfig {
     pub threads: usize,
     pub checkpoint_path: Option<String>,
     pub quiet: bool,
+    pub memory_budget_mib: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +53,11 @@ impl std::fmt::Display for HashSearchError {
 impl std::error::Error for HashSearchError {}
 
 pub fn search(config: &HashSearchConfig) -> Result<HashSearchReport, HashSearchError> {
+    if !(128..=65_536).contains(&config.memory_budget_mib) {
+        return Err(HashSearchError::Invalid(
+            "memory budget must be between 128 and 65536 MiB".into(),
+        ));
+    }
     let space = CandidateSpace::new(&config.charset, config.min_len, config.max_len)
         .map_err(|error| HashSearchError::Candidate(error.to_string()))?;
     let encoded = matches!(config.algorithm.as_str(), "bcrypt" | "scrypt" | "argon2");
@@ -66,7 +73,12 @@ pub fn search(config: &HashSearchConfig) -> Result<HashSearchReport, HashSearchE
         let parsed = PasswordHash::new(&config.target).map_err(|error| {
             HashSearchError::Invalid(format!("invalid encoded password hash: {error}"))
         })?;
-        validate_phc_cost(&config.algorithm, &parsed, config.threads)?;
+        validate_phc_cost(
+            &config.algorithm,
+            &parsed,
+            config.threads,
+            config.memory_budget_mib,
+        )?;
         Some(parsed)
     } else {
         None
@@ -152,6 +164,18 @@ pub fn search(config: &HashSearchConfig) -> Result<HashSearchReport, HashSearchE
         tested_this_run = tested_this_run
             .checked_add(batch.tested)
             .ok_or(HashSearchError::Overflow)?;
+        if crate::cancellation::is_requested() {
+            if let Some(path) = checkpoint_path.as_deref() {
+                checkpoint::save(path, "hash", &fingerprint, space.size(), next)
+                    .map_err(|error| HashSearchError::Checkpoint(error.to_string()))?;
+            }
+            let message = if checkpoint_path.is_some() {
+                "operation interrupted; the active batch will be retried from the saved checkpoint"
+            } else {
+                "operation interrupted; no checkpoint was configured, so a new run starts from the beginning"
+            };
+            return Err(HashSearchError::Worker(message.into()));
+        }
         next = end;
         progress.update(resumed_from + tested_this_run, space.size());
         if batch.found.is_some() {
@@ -199,6 +223,7 @@ fn validate_phc_cost(
     algorithm: &str,
     hash: &PasswordHash<'_>,
     threads: usize,
+    memory_budget_mib: usize,
 ) -> Result<(), HashSearchError> {
     let params = &hash.params;
     let (within_limits, memory_per_worker_kib) = if algorithm == "argon2" {
@@ -218,15 +243,21 @@ fn validate_phc_cost(
         (
             (1..=16).contains(&log_n) && (1..=8).contains(&r) && (1..=4).contains(&p),
             if (1..=16).contains(&log_n) {
-                (1_u64 << log_n) * u64::from(r) / 8
+                ((1_u64 << log_n)
+                    .saturating_mul(u64::from(r))
+                    .saturating_add(u64::from(p).saturating_mul(u64::from(r))))
+                    / 8
             } else {
                 u64::MAX
             },
         )
     };
-    if !within_limits || memory_per_worker_kib.saturating_mul(threads as u64) > 262_144 {
+    if !within_limits
+        || memory_per_worker_kib.saturating_mul(threads as u64)
+            > (memory_budget_mib as u64).saturating_mul(1024)
+    {
         return Err(HashSearchError::Invalid(format!(
-            "{algorithm} parameters exceed cravdata resource limits (Argon2: m=8..65536 KiB, t=1..10, p=1..8; scrypt: ln=1..16, r=1..8, p=1..4; aggregate memory across workers: 256 MiB maximum)"
+            "{algorithm} parameters exceed cravdata resource limits (Argon2: m=8..65536 KiB, t=1..10, p=1..8; scrypt: ln=1..16, r=1..8, p=1..4; aggregate memory across workers: configured budget of {memory_budget_mib} MiB)"
         )));
     }
     Ok(())
@@ -249,82 +280,6 @@ fn checkpoint_fingerprint(config: &HashSearchConfig) -> String {
     )
 }
 
-fn digest_length(algorithm: &str) -> Option<usize> {
-    Some(match algorithm {
-        "md5" => 16,
-        "sha1" | "pbkdf2-sha1" => 20,
-        "sha224" => 28,
-        "sha256" | "pbkdf2-sha256" => 32,
-        "sha384" => 48,
-        "sha512" | "pbkdf2-sha512" => 64,
-        _ => return None,
-    })
-}
-fn verify_candidate(
-    algorithm: &str,
-    data: &[u8],
-    target: &[u8],
-    encoded_target: &str,
-    parsed: Option<&PasswordHash<'_>>,
-    salt: Option<&[u8]>,
-    rounds: Option<u32>,
-) -> bool {
-    match algorithm {
-        "bcrypt" => std::str::from_utf8(data)
-            .ok()
-            .is_some_and(|password| bcrypt::verify(password, encoded_target).unwrap_or(false)),
-        "scrypt" => parsed.is_some_and(|hash| scrypt::Scrypt.verify_password(data, hash).is_ok()),
-        "argon2" => parsed.is_some_and(|hash| {
-            argon2::Argon2::default()
-                .verify_password(data, hash)
-                .is_ok()
-        }),
-        "md5" => md5::Md5::digest(data).as_slice() == target,
-        "sha1" => sha1::Sha1::digest(data).as_slice() == target,
-        "sha224" => sha2::Sha224::digest(data).as_slice() == target,
-        "sha256" => sha2::Sha256::digest(data).as_slice() == target,
-        "sha384" => sha2::Sha384::digest(data).as_slice() == target,
-        "sha512" => sha2::Sha512::digest(data).as_slice() == target,
-        "pbkdf2-sha1" => {
-            let (Some(salt), Some(rounds)) = (salt, rounds) else {
-                return false;
-            };
-            let mut output = [0_u8; 20];
-            pbkdf2::pbkdf2_hmac::<sha1::Sha1>(data, salt, rounds, &mut output);
-            output.as_slice() == target
-        }
-        "pbkdf2-sha256" => {
-            let (Some(salt), Some(rounds)) = (salt, rounds) else {
-                return false;
-            };
-            let mut output = [0_u8; 32];
-            pbkdf2::pbkdf2_hmac::<sha2::Sha256>(data, salt, rounds, &mut output);
-            output.as_slice() == target
-        }
-        "pbkdf2-sha512" => {
-            let (Some(salt), Some(rounds)) = (salt, rounds) else {
-                return false;
-            };
-            let mut output = [0_u8; 64];
-            pbkdf2::pbkdf2_hmac::<sha2::Sha512>(data, salt, rounds, &mut output);
-            output.as_slice() == target
-        }
-        _ => false,
-    }
-}
-fn decode_hex(value: &str) -> Option<Vec<u8>> {
-    if value.len() % 2 != 0 {
-        return None;
-    }
-    value
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| {
-            let text = std::str::from_utf8(pair).ok()?;
-            u8::from_str_radix(text, 16).ok()
-        })
-        .collect()
-}
 fn remove_checkpoint(path: &Path) {
     let _ = std::fs::remove_file(path);
     let mut temporary = path.as_os_str().to_os_string();
@@ -347,6 +302,7 @@ mod tests {
             threads: 2,
             checkpoint_path: None,
             quiet: true,
+            memory_budget_mib: crate::limits::DEFAULT_MEMORY_BUDGET_MIB,
         }
     }
     #[test]
@@ -411,6 +367,7 @@ mod tests {
                 threads: 2,
                 checkpoint_path: None,
                 quiet: true,
+                memory_budget_mib: crate::limits::DEFAULT_MEMORY_BUDGET_MIB,
             };
             assert_eq!(
                 search(&value).unwrap().found.as_deref(),
@@ -419,6 +376,35 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn matches_rfc6070_pbkdf2_hmac_sha1_iteration_two_vector() {
+        let value = HashSearchConfig {
+            algorithm: "pbkdf2-sha1".into(),
+            target: "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957".into(),
+            salt: Some(b"salt".to_vec()),
+            rounds: Some(2),
+            charset: "pasword".into(),
+            min_len: 8,
+            max_len: 8,
+            threads: 1,
+            checkpoint_path: None,
+            quiet: true,
+            memory_budget_mib: crate::limits::DEFAULT_MEMORY_BUDGET_MIB,
+        };
+        assert_eq!(search(&value).unwrap().found.as_deref(), Some("password"));
+    }
+
+    #[test]
+    fn matches_rfc7914_scrypt_empty_password_vector() {
+        let params = scrypt::Params::new(4, 1, 1, 64).unwrap();
+        let mut output = [0_u8; 64];
+        scrypt::scrypt(b"", b"", &params, &mut output).unwrap();
+        assert_eq!(
+            hex_encode(&output),
+            "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906"
+        );
+    }
+
     #[test]
     fn resumes_from_checkpoint_without_skipping_the_match() {
         let mut value = config();
@@ -456,6 +442,7 @@ mod tests {
             threads: 2,
             checkpoint_path: None,
             quiet: true,
+            memory_budget_mib: crate::limits::DEFAULT_MEMORY_BUDGET_MIB,
         };
         let fingerprint = checkpoint_fingerprint(&value);
         value.rounds = Some(2);
@@ -507,30 +494,72 @@ mod tests {
             )
             .unwrap()
             .to_string();
-        let argon2_params = argon2::Params::new(8, 1, 1, None).unwrap();
-        let argon2 = argon2::Argon2::new(
+        let mut vectors = vec![("bcrypt", bcrypt_hash), ("scrypt", scrypt_hash)];
+        for algorithm in [
+            argon2::Algorithm::Argon2d,
+            argon2::Algorithm::Argon2i,
             argon2::Algorithm::Argon2id,
-            argon2::Version::V0x13,
-            argon2_params,
-        );
-        let argon2_hash = argon2.hash_password(b"aaa", &salt).unwrap().to_string();
-        for (algorithm, target) in [
-            ("bcrypt", bcrypt_hash),
-            ("scrypt", scrypt_hash),
-            ("argon2", argon2_hash),
         ] {
+            for version in [argon2::Version::V0x10, argon2::Version::V0x13] {
+                let params = argon2::Params::new(8, 1, 1, None).unwrap();
+                let hasher = argon2::Argon2::new(algorithm, version, params);
+                let target = hasher.hash_password(b"aaa", &salt).unwrap().to_string();
+                vectors.push(("argon2", target));
+            }
+        }
+        for (algorithm, target) in vectors {
             let mut value = config();
             value.algorithm = algorithm.into();
-            value.target = target;
+            value.target = target.clone();
             value.charset = "a".into();
             value.min_len = 3;
             value.max_len = 3;
             assert_eq!(
                 search(&value).unwrap().found.as_deref(),
                 Some("aaa"),
-                "{algorithm}"
+                "{algorithm}: {target}"
             );
         }
+    }
+
+    #[test]
+    fn verifies_bcrypt_legacy_prefixes_and_long_password_truncation() {
+        let vectors = [
+            (
+                "password",
+                "$2a$04$UuTkLRZZ6QofpDOlMz32MuuxEHA43WOemOYHPz6.SjsVsyO1tDU96",
+            ),
+            (
+                "password",
+                "$2y$04$UuTkLRZZ6QofpDOlMz32MuuxEHA43WOemOYHPz6.SjsVsyO1tDU96",
+            ),
+            (
+                "correctbatteryhorsestapler",
+                "$2b$04$EGdrhbKUv8Oc9vGiXX0HQOxSg445d458Muh7DAHskb6QbtCvdxcie",
+            ),
+        ];
+        for (password, target) in vectors {
+            assert!(verify_candidate(
+                "bcrypt",
+                password.as_bytes(),
+                &[],
+                target,
+                None,
+                None,
+                None
+            ));
+        }
+        let long_password = "x".repeat(100);
+        let long_hash = "$2a$05$......................YgIDy4hFBdVlc/6LHnD9mX488r9cLd2";
+        assert!(verify_candidate(
+            "bcrypt",
+            long_password.as_bytes(),
+            &[],
+            long_hash,
+            None,
+            None,
+            None
+        ));
     }
 
     #[test]
