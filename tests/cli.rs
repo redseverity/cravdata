@@ -14,9 +14,9 @@ fn cravdata(args:&[&str])->std::process::Output{
     let o=cravdata(&["hash","--algorithm","sha256","--charset","abc","--min","3","--max","3","--threads","2","ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"]);
     assert!(o.status.success()); assert!(String::from_utf8_lossy(&o.stdout).contains("[MATCH] Candidate found: abc"));
 }
-#[test] fn file_mode_remains_unimplemented(){
+#[test] fn file_mode_requires_an_existing_archive(){
     let o=cravdata(&["file","--charset","abc","sample.dat"]); assert!(!o.status.success());
-    assert!(String::from_utf8_lossy(&o.stderr).contains("not implemented"));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("does not exist"));
 }
 #[test] fn invalid_configuration_is_rejected(){
     assert!(!cravdata(&["--verbose"]).status.success());

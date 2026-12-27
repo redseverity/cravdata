@@ -1,34 +1,43 @@
-# Roadmap e decisões
+# Roadmap and design decisions
 
-## Entregue
+## Completed
 
-- Migração da CLI/configuração de C para Rust.
-- Parser próprio e validação centralizada.
-- Cálculo checked da cardinalidade do keyspace em `u128`.
-- Validação de alfabeto Unicode não vazio e sem símbolos repetidos.
-- Benchmark CPU paralelo com particionamento determinístico.
-- Limite de trabalho configurável para execuções reproduzíveis.
-- Relatório com cardinalidade, iterações, workers, tempo e checksum.
-- Testes unitários e de integração.
+- Migrated the CLI and configuration layer from C to Rust.
+- Added a custom argument parser and centralized validation.
+- Implemented checked `u128` keyspace cardinality calculations.
+- Added Unicode character-set validation (non-empty, no duplicate symbols).
+- Implemented a deterministic parallel CPU benchmark.
+- Added offline candidate search for direct MD5 and SHA-family digests.
+- Added encrypted archive password verification through libarchive.
+- Added encrypted PDF password verification through qpdf.
+- Added configurable character sets, candidate lengths, and worker counts.
+- Added atomic checkpoint persistence and resume support for hash and file searches.
+- Added unit and integration test coverage.
 
-## Próximas etapas
+## Planned improvements
 
-1. Adicionar cancelamento cooperativo e métricas de progresso.
-2. Melhorar benchmarks: warm-up, múltiplas amostras, mediana e throughput.
-3. Comparar escalabilidade por quantidade de threads e tamanhos de carga.
-4. Adicionar documentação de profiling com perf/flamegraph.
-5. Avaliar otimizações após medir gargalos reais.
-6. Revisar separadamente qualquer expansão de escopo para análise criptográfica.
+1. Add cooperative cancellation and live progress reporting.
+2. Improve benchmark methodology with warm-up, repeated samples, median runtime, and throughput.
+3. Measure scaling across worker counts and workload sizes.
+4. Add profiling documentation using tools such as `perf` and flamegraphs.
+5. Evaluate optimizations only after measuring real bottlenecks.
+6. Consider format-specific verifiers for password-protected Office documents.
 
-## Limites explícitos
+## Explicit limitations
 
-O motor atual não emite candidatos de senha, não verifica hashes de credenciais, não tenta autenticação e não descriptografa arquivos. O benchmark mede apenas uma carga sintética de CPU e não deve ser interpretado como taxa de cracking.
+- Keyspace cardinality is limited to `u128`.
+- Hash mode currently supports direct unsalted MD5 and SHA-family digests; bcrypt, scrypt, Argon2, PBKDF2, and salted or parameterized schemes are not implemented.
+- File mode depends on the formats and encryption methods enabled in the linked libarchive build.
+- PDF mode requires qpdf to be installed and available in PATH.
+- Password-protected Office documents are not currently supported.
+- Recovery is limited by the configured keyspace and available hardware; finding a password is not guaranteed.
 
-## Decisões
+## Design decisions
 
 - Rust stable, edition 2024.
-- Ownership padrão e `unsafe` proibido.
-- Sem dependências externas desnecessárias.
-- Paralelismo com `std::thread::scope`.
-- Overflow tratado explicitamente.
-- Não alegar ganho de performance sem comparação reproduzível.
+- Standard ownership and borrowing; unsafe code is forbidden.
+- Avoid unnecessary dependencies.
+- Use `std::thread::scope` for scoped parallelism.
+- Handle arithmetic overflow explicitly.
+- Do not claim performance improvements without reproducible measurements.
+- Use the software only with files and hashes you own or are authorized to assess.

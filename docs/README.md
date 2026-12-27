@@ -1,5 +1,6 @@
-# Documentação
-- architecture.md: módulos, fluxo e limites atuais.
-- cli.md: comandos, flags e validações.
-- development.md: build, testes e convenções Rust.
-- roadmap.md: lacunas e próximas etapas.
+# Documentation
+
+- `architecture.md`: modules, execution flow, and current design constraints.
+- `cli.md`: commands, options, and validation rules.
+- `development.md`: build requirements, tests, and Rust conventions.
+- `roadmap.md`: completed work, planned improvements, and design decisions.
