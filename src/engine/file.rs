@@ -1,12 +1,33 @@
-use libarchive2::ReadArchive;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
+use std::process::{Child, Output};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-const CHECKPOINT_BATCH: u128 = 50_000;
+use super::{candidate::CandidateSpace, checkpoint, executor::execute_batch, progress::Progress};
+mod office;
+mod rar;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileFormat {
+    Pdf,
+    Archive,
+    Rar,
+    SevenZip,
+    Office,
+}
+impl FileFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pdf => "PDF",
+            Self::Archive => "archive",
+            Self::Rar => "RAR archive",
+            Self::SevenZip => "7z archive",
+            Self::Office => "Office document",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct FileSearchConfig {
@@ -16,9 +37,11 @@ pub struct FileSearchConfig {
     pub max_len: usize,
     pub threads: usize,
     pub checkpoint_path: Option<String>,
+    pub quiet: bool,
+    pub resources: crate::config::ResourceLimits,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FileSearchReport {
     pub found: Option<String>,
     pub tested: u128,
@@ -26,242 +49,512 @@ pub struct FileSearchReport {
     pub elapsed_nanos: u128,
     pub workers: usize,
     pub resumed_from: u128,
+    pub format: FileFormat,
 }
 
 #[derive(Debug)]
 pub enum FileSearchError {
     Invalid(String),
+    Candidate(String),
+    Checkpoint(String),
+    Worker(String),
     Overflow,
-    WorkerPanicked,
-    Io(String),
-    CheckpointFormat,
-    CheckpointMismatch,
+    Io(std::io::Error),
 }
-
 impl std::fmt::Display for FileSearchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(s) | Self::Io(s) => f.write_str(s),
-            Self::Overflow => f.write_str("keyspace exceeds u128 capacity"),
-            Self::WorkerPanicked => f.write_str("file-search worker panicked"),
-            Self::CheckpointFormat => f.write_str("checkpoint file is invalid or corrupted"),
-            Self::CheckpointMismatch => f.write_str("checkpoint does not match this archive, charset or length range"),
+            Self::Invalid(value)
+            | Self::Candidate(value)
+            | Self::Checkpoint(value)
+            | Self::Worker(value) => f.write_str(value),
+            Self::Overflow => f.write_str("search counter exceeds u128 capacity"),
+            Self::Io(error) => write!(f, "file I/O error: {error}"),
         }
     }
 }
 impl std::error::Error for FileSearchError {}
 
-pub fn search(c: &FileSearchConfig) -> Result<FileSearchReport, FileSearchError> {
-    let path = PathBuf::from(&c.path);
-    if !path.is_file() {
-        return Err(FileSearchError::Invalid(format!("target file does not exist or is not a regular file: {}", c.path)));
+pub fn search(config: &FileSearchConfig) -> Result<FileSearchReport, FileSearchError> {
+    config
+        .resources
+        .validate()
+        .map_err(FileSearchError::Invalid)?;
+    let requested_path = PathBuf::from(&config.path);
+    let path = fs::canonicalize(&requested_path).map_err(|error| {
+        FileSearchError::Invalid(format!(
+            "target file does not exist or cannot be accessed: {}: {error}",
+            requested_path.display()
+        ))
+    })?;
+    let metadata = fs::metadata(&path).map_err(|error| {
+        FileSearchError::Invalid(format!(
+            "target file does not exist or cannot be accessed: {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(FileSearchError::Invalid(
+            "target path is not a regular file".into(),
+        ));
     }
-    let chars: Vec<char> = c.charset.chars().collect();
-    if chars.is_empty() || c.min_len == 0 || c.min_len > c.max_len {
-        return Err(FileSearchError::Invalid("invalid charset or length range".into()));
+    if metadata.len() == 0 {
+        return Err(FileSearchError::Invalid("target file is empty".into()));
     }
-    let mut unique = chars.clone();
-    unique.sort_unstable();
-    unique.dedup();
-    if unique.len() != chars.len() {
-        return Err(FileSearchError::Invalid("charset contains duplicate symbols".into()));
+    if checkpoint::exceeds_input_limit(metadata.len(), config.resources.max_input_file_bytes) {
+        return Err(FileSearchError::Invalid(format!(
+            "target file exceeds the {}-byte input limit",
+            config.resources.max_input_file_bytes
+        )));
     }
-
-    let mut keyspace = 0u128;
-    let mut power = 1u128;
-    for len in 1..=c.max_len {
-        power = power.checked_mul(chars.len() as u128).ok_or(FileSearchError::Overflow)?;
-        if len >= c.min_len {
-            keyspace = keyspace.checked_add(power).ok_or(FileSearchError::Overflow)?;
+    let fingerprint =
+        checkpoint::file_fingerprint_with_limit(&path, config.resources.max_input_file_bytes)
+            .map_err(|error| FileSearchError::Checkpoint(error.to_string()))?;
+    let format = detect_format(&path, &config.resources)?;
+    let space = CandidateSpace::new(&config.charset, config.min_len, config.max_len)
+        .map_err(|error| FileSearchError::Candidate(error.to_string()))?;
+    let checkpoint_path = config.checkpoint_path.as_deref().map(PathBuf::from);
+    if let Some(cp) = checkpoint_path.as_deref() {
+        if fs::canonicalize(cp).ok() == fs::canonicalize(&path).ok() {
+            return Err(FileSearchError::Invalid(
+                "checkpoint path must not point to the target file".into(),
+            ));
         }
     }
-
-    let checkpoint = c.checkpoint_path.as_deref().map(PathBuf::from);
-    if let Some(cp) = checkpoint.as_deref() {
-        if cp.exists() && fs::canonicalize(cp).ok() == fs::canonicalize(&path).ok() {
-            return Err(FileSearchError::Invalid("checkpoint path must not point to the archive itself".into()));
-        }
-    }
-    let mut next = if let Some(cp) = checkpoint.as_deref() {
-        if cp.exists() { load_checkpoint(cp, c, keyspace)? } else { 0 }
-    } else { 0 };
-    if next > keyspace { return Err(FileSearchError::CheckpointFormat); }
+    let _checkpoint_lock = checkpoint_path
+        .as_deref()
+        .map(checkpoint::CheckpointLock::acquire)
+        .transpose()
+        .map_err(|error| FileSearchError::Checkpoint(error.to_string()))?;
+    let mut next = if let Some(cp) = checkpoint_path.as_deref().filter(|value| value.exists()) {
+        checkpoint::load(
+            cp,
+            "file",
+            &format!(
+                "{}:{}:{}:{}",
+                fingerprint, config.charset, config.min_len, config.max_len
+            ),
+            space.size(),
+        )
+        .map_err(|error| FileSearchError::Checkpoint(error.to_string()))?
+    } else {
+        0
+    };
     let resumed_from = next;
-    let workers = c.threads.max(1).min(256);
+    let workers = effective_workers(
+        config.threads,
+        space.size(),
+        config.resources.memory_budget_mib,
+    );
+    let mut worker_resources = config.resources.clone();
+    worker_resources.memory_budget_mib = (config.resources.memory_budget_mib / workers)
+        .max(crate::limits::FILE_WORKER_MEMORY_ESTIMATE_MIB);
     let started = Instant::now();
-    let mut found_result = None;
-    let mut tested_this_run = 0u128;
+    let mut progress = Progress::new(config.quiet, next);
+    let mut found = None;
+    let mut tested_this_run = 0_u128;
 
-    while next < keyspace {
-        let end = if checkpoint.is_some() { next.saturating_add(CHECKPOINT_BATCH).min(keyspace) } else { keyspace };
-        let stop = AtomicBool::new(false);
-        let found = Mutex::new(None::<String>);
-        let batch_workers = workers.min((end - next).min(256) as usize).max(1);
-        let batch_tested = thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(batch_workers);
-            for worker in 0..batch_workers {
-                let start = next + (end - next) * worker as u128 / batch_workers as u128;
-                let worker_end = next + (end - next) * (worker + 1) as u128 / batch_workers as u128;
-                let chars = &chars;
-                let stop = &stop;
-                let found = &found;
-                let path = &path;
-                handles.push(scope.spawn(move || {
-                    let mut count = 0u128;
-                    for index in start..worker_end {
-                        if stop.load(Ordering::Relaxed) { break; }
-                        let candidate = decode(index, chars, c.min_len, c.max_len);
-                        count += 1;
-                        if verifies_archive(path, &candidate) {
-                            let mut slot = found.lock().unwrap_or_else(|e| e.into_inner());
-                            if slot.is_none() {
-                                *slot = Some(candidate);
-                                stop.store(true, Ordering::Relaxed);
-                            }
-                            break;
-                        }
-                    }
-                    count
-                }));
-            }
-            let mut total = 0u128;
-            for handle in handles {
-                total = total.checked_add(handle.join().map_err(|_| FileSearchError::WorkerPanicked)?)
-                    .ok_or(FileSearchError::Overflow)?;
-            }
-            Ok::<u128, FileSearchError>(total)
+    while next < space.size() {
+        let end = next
+            .saturating_add(crate::limits::CHECKPOINT_BATCH_SIZE)
+            .min(space.size());
+        let batch = execute_batch(&space, next, end, workers, &|candidate| {
+            verify(&path, format, candidate, &worker_resources)
+        })
+        .map_err(|error| match error {
+            super::executor::BatchError::Validator(message) => FileSearchError::Invalid(message),
+            other => FileSearchError::Worker(other.to_string()),
         })?;
-        tested_this_run = tested_this_run.checked_add(batch_tested).ok_or(FileSearchError::Overflow)?;
-        found_result = found.into_inner().unwrap_or_else(|e| e.into_inner());
-        if found_result.is_some() { break; }
+        tested_this_run = tested_this_run
+            .checked_add(batch.tested)
+            .ok_or(FileSearchError::Overflow)?;
+        if crate::cancellation::is_requested() {
+            if let Some(path) = checkpoint_path.as_deref() {
+                checkpoint::save(
+                    path,
+                    "file",
+                    &format!(
+                        "{}:{}:{}:{}",
+                        fingerprint, config.charset, config.min_len, config.max_len
+                    ),
+                    space.size(),
+                    next,
+                )
+                .map_err(|error| FileSearchError::Checkpoint(error.to_string()))?;
+            }
+            let message = if checkpoint_path.is_some() {
+                "operation interrupted; the active batch will be retried from the saved checkpoint"
+            } else {
+                "operation interrupted; no checkpoint was configured, so a new run starts from the beginning"
+            };
+            return Err(FileSearchError::Worker(message.into()));
+        }
         next = end;
-        if let Some(cp) = checkpoint.as_deref() { save_checkpoint(cp, c, keyspace, next)?; }
+        progress.update(resumed_from + tested_this_run, space.size());
+        if batch.found.is_some() {
+            found = batch.found;
+            break;
+        }
+        if let Some(cp) = checkpoint_path.as_deref() {
+            checkpoint::save(
+                cp,
+                "file",
+                &format!(
+                    "{}:{}:{}:{}",
+                    fingerprint, config.charset, config.min_len, config.max_len
+                ),
+                space.size(),
+                next,
+            )
+            .map_err(|error| FileSearchError::Checkpoint(error.to_string()))?;
+        }
     }
-
-    let tested = resumed_from.checked_add(tested_this_run).ok_or(FileSearchError::Overflow)?;
-    if let Some(cp) = checkpoint.as_deref() {
-        if found_result.is_some() || next >= keyspace { remove_checkpoint(cp); }
-        else { save_checkpoint(cp, c, keyspace, next)?; }
+    progress.finish();
+    let final_fingerprint =
+        checkpoint::file_fingerprint_with_limit(&path, config.resources.max_input_file_bytes)
+            .map_err(|error| FileSearchError::Checkpoint(error.to_string()))?;
+    if final_fingerprint != fingerprint {
+        return Err(FileSearchError::Invalid(
+            "target file changed while the search was running; checkpoint was retained".into(),
+        ));
     }
+    if let Some(cp) = checkpoint_path.as_deref() {
+        if found.is_some() || next >= space.size() {
+            remove_checkpoint(cp);
+        }
+    }
+    let tested = tested_this_run;
     Ok(FileSearchReport {
-        found: found_result,
+        found,
         tested,
-        keyspace,
+        keyspace: space.size(),
         elapsed_nanos: started.elapsed().as_nanos(),
         workers,
         resumed_from,
+        format,
     })
 }
 
-fn verifies_archive(path: &Path, password: &str) -> bool {
-    let Ok(mut archive) = ReadArchive::open_with_passphrase(path, password) else { return false; };
-    let mut encrypted_entry_seen = false;
-    loop {
-        let entry = match archive.next_entry() {
-            Ok(Some(entry)) => entry,
-            Ok(None) => break,
-            Err(_) => return false,
-        };
-        encrypted_entry_seen |= entry.is_data_encrypted() || entry.is_metadata_encrypted();
-        drop(entry);
-        let mut buffer = [0u8; 8192];
-        loop {
-            match archive.read_data(&mut buffer) {
-                Ok(0) => break,
-                Ok(_) => {},
-                Err(_) => return false,
-            }
-        }
-    }
-    encrypted_entry_seen
+fn effective_workers(requested: usize, keyspace: u128, memory_budget_mib: usize) -> usize {
+    let memory_limited =
+        (memory_budget_mib / crate::limits::FILE_WORKER_MEMORY_ESTIMATE_MIB).max(1);
+    requested
+        .clamp(1, crate::limits::MAX_WORKERS)
+        .min(memory_limited)
+        .min(keyspace.min(crate::limits::CHECKPOINT_BATCH_SIZE) as usize)
+        .max(1)
 }
 
-fn checkpoint_contents(c: &FileSearchConfig, total: u128, next: u128) -> String {
-    format!("CRAVDATA_FILE_CHECKPOINT_1\n{total}\n{next}\n{}\n{}\n{}\n{}\n",
-        hex_encode(c.path.as_bytes()), hex_encode(c.charset.as_bytes()), c.min_len, c.max_len)
+pub fn benchmark_validator(
+    path: &Path,
+    password: &str,
+    iterations: usize,
+    resources: &crate::config::ResourceLimits,
+) -> Result<(FileFormat, u128), String> {
+    resources.validate()?;
+    let path = fs::canonicalize(path)
+        .map_err(|error| format!("could not resolve benchmark fixture: {error}"))?;
+    let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
+    if !metadata.is_file()
+        || checkpoint::exceeds_input_limit(metadata.len(), resources.max_input_file_bytes)
+    {
+        return Err(
+            "benchmark fixture is not a regular file or exceeds the configured input limit".into(),
+        );
+    }
+    let format = detect_format(&path, resources).map_err(|error| error.to_string())?;
+    let iterations = iterations.max(1);
+    let started = Instant::now();
+    for _ in 0..iterations {
+        if !verify(&path, format, password, resources)? {
+            return Err("benchmark password did not validate against the fixture".into());
+        }
+    }
+    Ok((format, started.elapsed().as_nanos()))
 }
-fn save_checkpoint(path: &Path, c: &FileSearchConfig, total: u128, next: u128) -> Result<(), FileSearchError> {
-    let mut tmp = path.as_os_str().to_os_string(); tmp.push(".tmp"); let tmp = PathBuf::from(tmp);
-    let data = checkpoint_contents(c, total, next);
-    let mut file = OpenOptions::new().create(true).truncate(true).write(true).open(&tmp).map_err(io_error)?;
-    file.write_all(data.as_bytes()).map_err(io_error)?;
-    file.sync_all().map_err(io_error)?;
-    fs::rename(&tmp, path).map_err(io_error)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(dir) = File::open(parent) { let _ = dir.sync_all(); }
+
+#[cfg(test)]
+fn check_entry_budget(
+    entries: &mut u64,
+    total: &mut u64,
+    size: u64,
+    limits: &crate::config::ResourceLimits,
+) -> Result<(), String> {
+    *entries = entries
+        .checked_add(1)
+        .ok_or_else(|| "archive entry count overflow".to_owned())?;
+    *total = total
+        .checked_add(size)
+        .ok_or_else(|| "archive uncompressed size overflow".to_owned())?;
+    if *entries > limits.max_archive_entries {
+        return Err(format!(
+            "archive exceeds the {}-entry limit",
+            limits.max_archive_entries
+        ));
+    }
+    if size > limits.max_entry_uncompressed_bytes {
+        return Err(format!(
+            "archive entry exceeds the {}-byte uncompressed size limit",
+            limits.max_entry_uncompressed_bytes
+        ));
+    }
+    if *total > limits.max_total_uncompressed_bytes {
+        return Err(format!(
+            "archive exceeds the {}-byte total uncompressed size limit",
+            limits.max_total_uncompressed_bytes
+        ));
     }
     Ok(())
 }
-fn load_checkpoint(path: &Path, c: &FileSearchConfig, total: u128) -> Result<u128, FileSearchError> {
-    let mut data = String::new();
-    File::open(path).map_err(io_error)?.read_to_string(&mut data).map_err(io_error)?;
-    let lines: Vec<&str> = data.lines().collect();
-    if lines.len() != 7 || lines[0] != "CRAVDATA_FILE_CHECKPOINT_1" { return Err(FileSearchError::CheckpointFormat); }
-    let stored_total = lines[1].parse::<u128>().map_err(|_| FileSearchError::CheckpointFormat)?;
-    let next = lines[2].parse::<u128>().map_err(|_| FileSearchError::CheckpointFormat)?;
-    let target = hex_decode(lines[3])?;
-    let charset = hex_decode(lines[4])?;
-    let min = lines[5].parse::<usize>().map_err(|_| FileSearchError::CheckpointFormat)?;
-    let max = lines[6].parse::<usize>().map_err(|_| FileSearchError::CheckpointFormat)?;
-    if stored_total != total || target != c.path || charset != c.charset || min != c.min_len || max != c.max_len {
-        return Err(FileSearchError::CheckpointMismatch);
+
+fn detect_format(
+    path: &Path,
+    limits: &crate::config::ResourceLimits,
+) -> Result<FileFormat, FileSearchError> {
+    let mut file = File::open(path).map_err(FileSearchError::Io)?;
+    let mut signature = [0_u8; 8];
+    let count = file.read(&mut signature).map_err(FileSearchError::Io)?;
+    if has_pdf_signature(&signature, count) {
+        match crate::worker::inspect_pdf(path, limits) {
+            Ok(true) => return Ok(FileFormat::Pdf),
+            Ok(false) => {
+                return Err(FileSearchError::Invalid(
+                    "PDF is not encrypted; no password recovery is necessary".into(),
+                ));
+            }
+            Err(error) => return Err(FileSearchError::Invalid(error)),
+        }
     }
-    if next > total { return Err(FileSearchError::CheckpointFormat); }
-    Ok(next)
-}
-fn remove_checkpoint(path: &Path) {
-    let _ = fs::remove_file(path);
-    let mut tmp = path.as_os_str().to_os_string(); tmp.push(".tmp"); let _ = fs::remove_file(PathBuf::from(tmp));
-}
-fn io_error(e: std::io::Error) -> FileSearchError { FileSearchError::Io(format!("checkpoint I/O error: {e}")) }
-fn hex_encode(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
-fn hex_decode(value: &str) -> Result<String, FileSearchError> {
-    if value.len() % 2 != 0 { return Err(FileSearchError::CheckpointFormat); }
-    let mut bytes = Vec::with_capacity(value.len() / 2);
-    for pair in value.as_bytes().chunks_exact(2) {
-        let s = std::str::from_utf8(pair).map_err(|_| FileSearchError::CheckpointFormat)?;
-        bytes.push(u8::from_str_radix(s, 16).map_err(|_| FileSearchError::CheckpointFormat)?);
+    if count >= 6 && &signature[..6] == b"7z\xBC\xAF'\x1C" {
+        return match crate::worker::inspect_7z(path, limits) {
+            Ok(true) => Ok(FileFormat::SevenZip),
+            Ok(false) => Err(FileSearchError::Invalid(
+                "7z archive is not encrypted; no password recovery is necessary".into(),
+            )),
+            Err(error) => Err(FileSearchError::Invalid(error)),
+        };
     }
-    String::from_utf8(bytes).map_err(|_| FileSearchError::CheckpointFormat)
+    if count >= 7
+        && (&signature[..7] == b"Rar!\x1A\x07\x00" || &signature[..7] == b"Rar!\x1A\x07\x01")
+    {
+        return rar::detect(path, limits);
+    }
+    if count == 8 && signature == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
+        office::ensure_backend(path, limits)?;
+        return Ok(FileFormat::Office);
+    }
+    let known_archive = is_known_archive_signature(path)?;
+    match crate::worker::inspect_archive(path, limits) {
+        Ok(true) => Ok(FileFormat::Archive),
+        Ok(false) if known_archive => Err(FileSearchError::Invalid(
+            "archive is not encrypted; no password recovery is necessary".into(),
+        )),
+        Ok(false) => Err(FileSearchError::Invalid(
+            "file format is not recognized as a supported encrypted archive".into(),
+        )),
+        Err(error) if known_archive => Err(FileSearchError::Invalid(format!(
+            "recognized archive could not be validated by the isolated libarchive backend: {error}"
+        ))),
+        Err(_) => Err(FileSearchError::Invalid(
+            "unsupported file format; no validator is available for this file type".into(),
+        )),
+    }
 }
 
-fn decode(mut index: u128, chars: &[char], min: usize, max: usize) -> String {
-    let base = chars.len() as u128;
-    let mut len = min;
+fn has_pdf_signature(signature: &[u8], count: usize) -> bool {
+    count >= 5 && signature.get(..5) == Some(b"%PDF-".as_slice())
+}
+
+fn is_known_archive_signature(path: &Path) -> Result<bool, FileSearchError> {
+    let mut file = File::open(path).map_err(FileSearchError::Io)?;
+    let mut header = [0_u8; 265];
+    let count = file.read(&mut header).map_err(FileSearchError::Io)?;
+    let bytes = &header[..count];
+    Ok(bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+        || bytes.starts_with(b"Rar!\x1A\x07\x00")
+        || bytes.starts_with(b"Rar!\x1A\x07\x01\x00")
+        || bytes.starts_with(b"MSCF")
+        || bytes.starts_with(b"\x1F\x8B")
+        || bytes.starts_with(b"BZh")
+        || bytes.starts_with(b"\xFD7zXZ\x00")
+        || bytes.get(257..262).is_some_and(|magic| magic == b"ustar"))
+}
+
+fn verify(
+    path: &Path,
+    format: FileFormat,
+    password: &str,
+    limits: &crate::config::ResourceLimits,
+) -> Result<bool, String> {
+    match format {
+        FileFormat::Pdf => crate::worker::verify_pdf(path, password, limits),
+        FileFormat::Archive => crate::worker::verify_archive(path, password, limits),
+        FileFormat::Rar => rar::verify(path, password, limits),
+        FileFormat::SevenZip => crate::worker::verify_7z(path, password, limits),
+        FileFormat::Office => office::verify(path, password, limits),
+    }
+}
+
+pub(super) fn wait_with_timeout_for(
+    mut child: Child,
+    backend: &str,
+    timeout: Duration,
+) -> Result<Output, String> {
+    let deadline = Instant::now() + timeout;
     loop {
-        let count = base.pow(len as u32);
-        if index < count { break; }
-        index -= count;
-        len += 1;
-        if len > max { return String::new(); }
+        if crate::cancellation::is_requested() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{backend} was stopped because the operation was interrupted"
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|error| format!("could not collect {backend} output: {error}"));
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{backend} exceeded the {}-second validation timeout; the search was stopped and its checkpoint was retained",
+                    timeout.as_secs_f64()
+                ));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not monitor {backend}: {error}"));
+            }
+        }
     }
-    let mut out = vec![chars[0]; len];
-    for pos in (0..len).rev() {
-        out[pos] = chars[(index % base) as usize];
-        index /= base;
-    }
-    out.into_iter().collect()
+}
+
+fn remove_checkpoint(path: &Path) {
+    let _ = fs::remove_file(path);
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(format!(".tmp.{}", std::process::id()));
+    let _ = fs::remove_file(PathBuf::from(temporary));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
     #[test]
-    fn keyspace_and_candidate_order_are_deterministic() {
-        assert_eq!(decode(0, &['a', 'b'], 1, 2), "a");
-        assert_eq!(decode(1, &['a', 'b'], 1, 2), "b");
-        assert_eq!(decode(2, &['a', 'b'], 1, 2), "aa");
-        assert_eq!(decode(5, &['a', 'b'], 1, 2), "bb");
+    fn file_worker_concurrency_respects_the_aggregate_memory_budget() {
+        assert_eq!(effective_workers(16, 10_000, 64), 1);
+        assert_eq!(effective_workers(16, 10_000, 256), 2);
+        assert_eq!(effective_workers(16, 2, 256), 2);
     }
 
     #[test]
-    fn file_checkpoint_round_trips_and_checks_parameters() {
-        let path = std::env::temp_dir().join(format!("cravdata-file-{}.state", std::process::id()));
-        let config = FileSearchConfig { path: "archive.zip".into(), charset: "ab".into(), min_len: 1, max_len: 3, threads: 2, checkpoint_path: Some(path.to_string_lossy().into_owned()) };
-        save_checkpoint(&path, &config, 14, 5).unwrap();
-        assert_eq!(load_checkpoint(&path, &config, 14).unwrap(), 5);
-        let changed = FileSearchConfig { charset: "xyz".into(), ..config.clone() };
-        assert!(matches!(load_checkpoint(&path, &changed, 14), Err(FileSearchError::CheckpointMismatch)));
-        remove_checkpoint(&path);
+    fn archive_budget_rejects_entry_and_aggregate_expansion() {
+        let mut entries = 0;
+        let mut total = 0;
+        for _ in 0..4 {
+            assert!(
+                check_entry_budget(
+                    &mut entries,
+                    &mut total,
+                    crate::limits::MAX_ENTRY_UNCOMPRESSED_BYTES,
+                    &crate::config::ResourceLimits::default()
+                )
+                .is_ok()
+            );
+        }
+        assert!(
+            check_entry_budget(
+                &mut entries,
+                &mut total,
+                1,
+                &crate::config::ResourceLimits::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn recognizes_pdf_signature() {
+        assert!(has_pdf_signature(b"%PDF-1.7", 8));
+        assert!(!has_pdf_signature(b"PK\x03\x04", 4));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn external_validator_timeout_is_reported_and_child_is_stopped() {
+        let child = Command::new("sh")
+            .args(["-c", "exec sleep 5"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let result = wait_with_timeout_for(child, "test validator", Duration::from_millis(20));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_unreadable_archive_signatures_instead_of_returning_no_match() {
+        let path = std::env::temp_dir().join(format!(
+            "cravdata-invalid-archive-{}.zip",
+            std::process::id()
+        ));
+        fs::write(&path, b"PK\x03\x04this is not a valid archive").unwrap();
+        let result = detect_format(&path, &crate::config::ResourceLimits::default());
+        assert!(
+            matches!(result, Err(FileSearchError::Invalid(message)) if message.contains("libarchive") || message.contains("archive"))
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn configured_input_file_ceiling_is_enforced() {
+        let path =
+            std::env::temp_dir().join(format!("cravdata-size-limit-{}.bin", std::process::id()));
+        let file = File::create(&path).unwrap();
+        file.set_len(2 * 1024 * 1024).unwrap();
+        let resources = crate::config::ResourceLimits {
+            max_input_file_bytes: 1024 * 1024,
+            ..crate::config::ResourceLimits::default()
+        };
+        let config = FileSearchConfig {
+            path: path.to_string_lossy().into_owned(),
+            charset: "ab".into(),
+            min_len: 1,
+            max_len: 2,
+            threads: 1,
+            checkpoint_path: None,
+            quiet: true,
+            resources,
+        };
+        assert!(
+            search(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("input limit")
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_empty_file() {
+        let path = std::env::temp_dir().join(format!("cravdata-empty-{}.bin", std::process::id()));
+        fs::write(&path, []).unwrap();
+        let config = FileSearchConfig {
+            path: path.to_string_lossy().into_owned(),
+            charset: "ab".into(),
+            min_len: 1,
+            max_len: 2,
+            threads: 1,
+            checkpoint_path: None,
+            quiet: true,
+            resources: crate::config::ResourceLimits::default(),
+        };
+        assert!(search(&config).unwrap_err().to_string().contains("empty"));
+        let _ = fs::remove_file(path);
     }
 }
