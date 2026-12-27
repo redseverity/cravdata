@@ -150,3 +150,6 @@ mod tests {
 }
 
 pub mod hash;
+
+pub mod file;
+pub mod pdf;

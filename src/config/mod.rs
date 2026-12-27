@@ -17,10 +17,11 @@ impl Default for Settings {
 impl Settings {
     pub fn validate(&self)->Result<(),String>{
         if self.min>self.max{return Err(format!("[!] --min ({}) cannot exceed --max ({}).",self.min,self.max));}
-        if self.checkpoint_path.is_some() && self.mode!=Mode::Hash{return Err("[!] --checkpoint is only valid in hash mode.".into());}
+        if self.checkpoint_path.is_some() && !matches!(self.mode,Mode::Hash|Mode::File|Mode::Pdf){return Err("[!] --checkpoint is only valid in hash, file and PDF modes.".into());}
         if self.charset.as_deref().is_none_or(str::is_empty){return Err("[!] Missing required option '--charset / -c'.".into());}
         let chars:Vec<char>=self.charset.as_deref().unwrap_or_default().chars().collect();let mut unique=chars.clone();unique.sort_unstable();unique.dedup();
         if chars.len()!=unique.len(){return Err("[!] Charset contains duplicate symbols.".into());}
+        if matches!(self.mode,Mode::File|Mode::Pdf) && self.file.target_file.as_deref().is_none_or(str::is_empty){return Err("[!] File and PDF modes require a target file path.".into());}
         if self.mode==Mode::Hash{
             let target=self.hash.target_hash.as_deref().unwrap_or_default();
             if target.is_empty()||!target.bytes().all(|b|b.is_ascii_hexdigit()){return Err("[!] Target hash must be a non-empty hexadecimal digest.".into());}

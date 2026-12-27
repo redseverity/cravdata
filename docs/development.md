@@ -1,8 +1,12 @@
-# Desenvolvimento
+# Development
 
-Requisitos: Rust stable e Cargo (edition 2024). O projeto não depende de crates externos na engine.
+## Requirements
 
-## Comandos
+- Rust stable and Cargo (Rust edition 2024; minimum Rust version 1.85).
+- A C/C++ build toolchain and CMake for the native libarchive dependency.
+- On Kali/Debian, install the system packages listed in the main README, including `libzstd-dev` and `libacl1-dev`.
+
+## Common commands
 
 ```bash
 cargo build --release
@@ -11,24 +15,22 @@ cargo fmt --all
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-O toolchain do sistema precisa ter os componentes `rustfmt` e `clippy`. Se os subcomandos não estiverem disponíveis, instale-os pela distribuição Rust usada no ambiente (rustup, quando instalado, ou pacote da distribuição).
+## Conventions
 
-## Convenções
+- Prefer `Result` for recoverable failures.
+- Use `Option` for optional values.
+- Keep argument parsing free of side effects.
+- Do not introduce `unsafe` code.
+- Cover boundaries, overflow, checkpoint validation, and error paths with tests.
+- Do not optimize without a reproducible benchmark.
+- Keep synthetic benchmark measurements separate from cryptographic verification throughput.
 
-- Preferir `Result` para falhas recuperáveis.
-- Preferir `Option` para dados opcionais.
-- Manter parsing sem efeitos colaterais.
-- Não introduzir `unsafe`.
-- Cobrir limites, overflow e erros com testes.
-- Não otimizar sem benchmark reproduzível.
-- Separar medição sintética de qualquer implementação criptográfica futura.
+## Benchmarking
 
-## Benchmark
+The default benchmark is limited by `--iterations` (1,000,000). To compare worker counts, keep the character set, length range, and iteration limit constant while changing only `--threads`. Run multiple samples and compare median runtime and throughput; do not infer scalability from a single run.
 
-A execução padrão é limitada por `--iterations` (1.000.000). Para comparar threads, mantenha charset, faixa e limite constantes e altere apenas `--threads`. Faça várias execuções e compare mediana/throughput; não conclua escalabilidade a partir de uma única amostra.
+The checksum should remain identical for the same logical configuration regardless of worker count. Elapsed time naturally varies between runs.
 
-O checksum deve ser idêntico para a mesma configuração lógica, independentemente da quantidade de workers. O tempo decorrido naturalmente varia entre execuções.
+## Build profiles
 
-## Perfis
-
-Release usa otimização máxima, LTO thin, uma unidade de codegen e remoção de símbolos. Dev mantém informações de debug.
+The release profile enables optimization, thin LTO, a single code-generation unit, and symbol stripping. The development profile retains debug information.

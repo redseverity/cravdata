@@ -1,41 +1,72 @@
 # cravdata
 
-Ferramenta Rust para benchmark de keyspace e experimentos criptográficos offline em ambientes próprios/autorizados.
+A Rust command-line tool for CPU keyspace benchmarking and offline recovery of hashes, encrypted archive passwords, and protected PDF passwords in authorized environments.
 
-## Recursos
-- Benchmark paralelo e determinístico de espaço combinatório.
-- Busca offline de candidatos para hashes de laboratório.
-- Algoritmos: MD5, SHA-1, SHA-224, SHA-256, SHA-384 e SHA-512.
-- Busca hash percorre todo o keyspace configurado por padrão, sem flag de unlimited.
-- Checkpoint automático e retomada de progresso com `--checkpoint`.
+## Features
 
-## Build e testes
+- Parallel, deterministic keyspace benchmarking.
+- Offline candidate search for unsalted MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512 digests.
+- Encrypted archive password verification through `libarchive` (including tested ZIP ZipCrypto and AES-256 support).
+- Password verification for encrypted PDFs through `qpdf`.
+- Configurable character sets, minimum/maximum candidate lengths, and worker threads.
+- Full configured keyspace search by default in `hash` and `file` modes.
+- Automatic checkpoints and resume support through `--checkpoint`, saved every 50,000 completed candidates.
+
+## System dependencies
+
+`libarchive2` builds against the native libarchive library. On Kali/Debian, install the build dependencies with:
+
+```bash
+sudo apt update
+sudo apt install build-essential cmake clang libclang-dev libzstd-dev libacl1-dev liblz4-dev libxml2-dev libssl-dev zlib1g-dev libbz2-dev liblzma-dev
+```
+
+## Build and test
+
 ```bash
 cargo build --release
 cargo test
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-## Exemplo com retomada
+## Hash recovery
+
 ```bash
-./target/release/cravdata hash --algorithm sha256 --charset abc --min 1 --max 12 --threads 4 --checkpoint cravdata.state HASH_HEXADECIMAL
+./target/release/cravdata hash \
+  --algorithm sha256 \
+  --charset abc123 \
+  --min 1 \
+  --max 8 \
+  --threads 4 \
+  --checkpoint hash.state \
+  HASH_HEXADECIMAL
 ```
 
-O arquivo de checkpoint é atualizado a cada 50.000 candidatos concluídos. Se o processo for encerrado, execute novamente o mesmo comando com o mesmo caminho de checkpoint. A retomada é automática. É possível alterar o número de threads e o limite de iterações; algoritmo, hash-alvo, charset e comprimentos precisam permanecer iguais. Quando o limite de iterações for atingido, o checkpoint é preservado para permitir aumentar o limite ou usar `--unlimited) na próxima execução. O checkpoint é removido ao encontrar correspondência ou concluir todo o espaço de busca.
+Supported algorithms: `md5`, `sha1`, `sha224`, `sha256`, `sha384`, and `sha512`.
 
-## Opções
-- `--algorithm`: md5, sha1, sha224, sha256, sha384, sha512.
-- `--charset`: símbolos únicos que podem compor o candidato.
-- `--min` / `--max`: tamanhos entre 1 e 10.000.
-- `--threads`: workers paralelos (1–256).
-- `--iterations`: máximo de iterações do benchmark; não limita a busca hash.
-- `--checkpoint <path>`: salva e retoma o progresso automaticamente.
+## Encrypted archive recovery
 
-## Limitações e operação
-- O espaço de busca ainda é calculado em `u128); espaços maiores são rejeitados.
-- O checkpoint é gravado após cada bloco concluído (50.000 candidatos). Uma interrupção abrupta pode fazer repetir no máximo o bloco que estava em andamento.
-- Use armazenamento local confiável. A durabilidade depende do sistema de arquivos e do dispositivo.
-- Checkpoint não evita falhas de hardware, perda do disco ou corrupção física do armazenamento.
-- Apenas hashes diretos sem salt ou parâmetros adicionais; bcrypt, scrypt, Argon2 e PBKDF2 não são suportados.
-- `file` mode ainda não está implementado.
+```bash
+./target/release/cravdata file \
+  --charset abc123 \
+  --min 1 \
+  --max 8 \
+  --threads 4 \
+  --checkpoint archive.state \
+  ./archive.zip
+```
 
-Use somente hashes de laboratório ou sistemas sob sua autorização.
+The archive format is detected by libarchive. ZIP ZipCrypto and AES-256 have been tested. Other archive formats and encryption methods depend on the features enabled in the installed libarchive build. This mode targets encrypted archives. Use `pdf` mode for password-protected PDF documents; Office documents are not currently supported.
+
+## Checkpoints
+
+Checkpoints are written atomically after each 50,000-candidate batch. To resume after an interruption, rerun the same command with the same checkpoint path. The target, character set, and length range must match the checkpoint; the worker count may change. A process interrupted during a batch may repeat part of that batch. The checkpoint is removed after a match or after the configured keyspace is exhausted.
+
+## Limitations
+
+- Keyspace cardinality is calculated with `u128`; larger keyspaces are rejected.
+- Recovery time depends on the keyspace, archive format, encryption method, and hardware. A match is not guaranteed.
+- File mode verifies encrypted archives supported by the linked libarchive build. PDF mode uses `qpdf` to verify encrypted PDF passwords. Office documents are not currently supported.
+- Hash mode supports direct, unsalted digests only. bcrypt, scrypt, Argon2, PBKDF2, and salted or parameterized password hashes are not supported.
+- Use this software only with files and hashes you own or are explicitly authorized to assess.
