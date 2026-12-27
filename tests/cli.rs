@@ -15,16 +15,22 @@ fn help_is_available_without_configuration() {
 }
 
 #[test]
-fn valid_default_configuration_succeeds() {
-    let output = cravdata(&["--charset", "abc", "--verbose"]);
+fn valid_default_configuration_runs_benchmark() {
+    let output = cravdata(&["--charset", "abc", "--max", "3", "--iterations", "1000", "--verbose"]);
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("charset"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("keyspace_size"));
+    assert!(stdout.contains("iterations"));
+    assert!(stdout.contains("checksum"));
 }
 
 #[test]
-fn hash_mode_requires_target_and_charset() {
-    assert!(!cravdata(&["hash", "--charset", "abc"]).status.success());
-    assert!(!cravdata(&["hash", "digest"]).status.success());
+fn hash_and_file_modes_are_not_misrepresented_as_implemented() {
+    let hash = cravdata(&["hash", "--charset", "abc", "digest"]);
+    let file = cravdata(&["file", "--charset", "abc", "sample.dat"]);
+    assert!(!hash.status.success());
+    assert!(!file.status.success());
+    assert!(String::from_utf8_lossy(&hash.stderr).contains("not implemented"));
 }
 
 #[test]

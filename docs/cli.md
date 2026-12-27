@@ -1,31 +1,27 @@
 # CLI e configuração
 
-## Modos
-- default: configuração de geração; não aceita argumento posicional.
-- hash: exige target_hash.
-- file: exige target_file.
+## Modo default
 
-Todos os modos exigem charset. md5 só é aceito em hash.
+O modo default executa o benchmark determinístico do keyspace. Exige `--charset` e aceita:
 
-## Opções
-| Longa | Curta | Regra |
-|---|---|---|
-| --min | -m | inteiro entre 1 e 1000 |
-| --max | -x | inteiro entre 1 e 1000 |
-| --threads | -t | inteiro entre 1 e 256 |
-| --charset | -c | string não vazia |
-| --verbose | -v | flag booleana |
-| --help | -h | imprime ajuda |
-| --md5 | -1 | somente hash |
+| Opção | Regra |
+|---|---|
+| `-m, --min` | Inteiro entre 1 e 1000 |
+| `-x, --max` | Inteiro entre 1 e 1000 |
+| `-t, --threads` | Inteiro entre 1 e 256 |
+| `-c, --charset` | String não vazia, sem símbolos Unicode repetidos |
+| `-n, --iterations` | Inteiro positivo; padrão 1.000.000 |
+| `-v, --verbose` | Exibe configuração efetiva |
+| `-h, --help` | Exibe ajuda |
 
-Abreviações de opções longas são rejeitadas. A forma --option=value é aceita.
+Exemplo:
 
-## Exemplos
-~~~bash
-cravdata --charset abc123 --min 1 --max 5 --threads 4 --verbose
-cravdata hash --md5 --charset abc123 <hash>
-cravdata file --charset abc123 <arquivo>
-cravdata hash --help
-~~~
+```bash
+cravdata --charset abc123 --min 1 --max 5 --threads 4 --iterations 250000 --verbose
+```
 
-A CLI atual apenas valida e exibe configuração; não lê o conteúdo do arquivo nem calcula hashes.
+## Modos reservados
+
+`hash` e `file` continuam parseáveis por compatibilidade, mas sua execução retorna erro explícito de funcionalidade não implementada. A opção histórica `--md5` permanece restrita ao modo `hash`.
+
+Abreviações de opções longas são rejeitadas. A forma `--option=value` é aceita.

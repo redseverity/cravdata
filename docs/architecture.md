@@ -1,25 +1,38 @@
 # Arquitetura
 
-## Princípios
-- Parsing, configuração, validação e apresentação separados.
-- Estado explícito, sem configuração global mutável.
-- Result para falhas e Option para valores opcionais.
-- Ownership padrão do Rust; unsafe proibido.
-- Sem dependências externas enquanto a superfície funcional for pequena.
-
 ## Fluxo
-argv → cli::parse → CliAction → Settings::validate → ui::settings.
 
-O parser retorna Help sem exigir configuração obrigatória, ou Run com Settings validada posteriormente.
+`argv → cli::parse → Settings::validate → engine::run_benchmark → ui::benchmark`
+
+A CLI não contém lógica de cálculo. O motor recebe uma configuração própria e retorna um relatório estruturado.
 
 ## Módulos
-- cli: modo, flags e argumentos posicionais.
-- config: Settings, HashSettings, FileSettings e invariantes.
-- ui: ajuda e painel de configuração.
-- main: fronteira do processo, códigos de saída e orquestração.
 
-## Limite funcional
-A revisão C não possuía implementação de engine/core: o fluxo terminava após validar e, opcionalmente, imprimir configurações. Esta migração não inventa geração de candidatos, cracking de hashes, descriptografia ou paralelismo.
+- `cli`: parsing, modos e opções.
+- `config`: configuração da aplicação e validação.
+- `engine`: cardinalidade do keyspace, particionamento determinístico e benchmark paralelo.
+- `ui`: ajuda, configuração efetiva e relatório.
+- `main`: fronteira do processo e códigos de saída.
 
-## Evolução
-Manter futuro motor independente da CLI. Especificar e testar gerador, espaço de busca, verificador e cancelamento antes de otimizações SIMD ou código unsafe.
+## Engine
+
+A cardinalidade para um alfabeto com `b` símbolos e comprimentos entre `m` e `n` é:
+
+`N = b^m + b^(m+1) + ... + b^n`
+
+O cálculo usa operações checked em `u128`. O benchmark processa no máximo `--iterations` índices, distribuídos em intervalos contíguos e balanceados. Cada worker calcula um checksum de sua faixa; a combinação por XOR torna o resultado determinístico em diferentes quantidades de workers.
+
+O benchmark é intencionalmente limitado: não materializa strings candidatas, não imprime segredos e não contém verificador de hashes ou descriptografador.
+
+## Segurança e confiabilidade
+
+- `unsafe_code = "forbid"`.
+- Sem estado global mutável.
+- Sem dependências externas na engine.
+- Erros explícitos para alfabeto vazio, símbolos duplicados, faixa inválida e overflow.
+- Threads limitadas por configuração e quantidade de trabalho.
+- Nenhuma alegação de desempenho sem benchmark reproduzível.
+
+## Limites atuais
+
+Os modos hash/file são reconhecidos pela CLI, mas não executam análise de credenciais nem descriptografia. O benchmark mede o custo de uma carga determinística de CPU, não a velocidade de verificação de senhas.

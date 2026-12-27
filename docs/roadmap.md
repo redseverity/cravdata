@@ -1,33 +1,34 @@
 # Roadmap e decisões
 
 ## Entregue
-- CLI Rust sem dependências externas.
-- Modos default, hash e file.
-- Flags curtas/longas e forma --flag=value.
-- Validação de tipos, limites, argumentos obrigatórios e consistência.
-- Ajuda específica por modo e painel verbose.
-- Testes unitários do parser.
-- Makefile, toolchain stable e documentação.
 
-## Ainda não implementado
-Estas capacidades eram objetivos descritos, mas não existiam na implementação C analisada:
-- Gerador dinâmico de candidatos.
-- Traversal determinístico de keyspace.
-- Verificação de hashes.
-- Análise/descriptografia de arquivos protegidos.
-- Execução paralela CPU-bound.
-- SIMD e benchmarks do motor.
+- Migração da CLI/configuração de C para Rust.
+- Parser próprio e validação centralizada.
+- Cálculo checked da cardinalidade do keyspace em `u128`.
+- Validação de alfabeto Unicode não vazio e sem símbolos repetidos.
+- Benchmark CPU paralelo com particionamento determinístico.
+- Limite de trabalho configurável para execuções reproduzíveis.
+- Relatório com cardinalidade, iterações, workers, tempo e checksum.
+- Testes unitários e de integração.
 
 ## Próximas etapas
-1. Especificar formatos e critérios de sucesso dos experimentos offline.
-2. Projetar e testar gerador e traversal sem I/O.
-3. Adicionar verificador criptográfico com bibliotecas mantidas e vetores de teste.
-4. Adicionar worker pool, cancelamento e distribuição determinística.
-5. Criar benchmarks reproduzíveis antes de otimizações específicas de CPU.
-6. Documentar limites de uso, desempenho e compatibilidade.
+
+1. Adicionar cancelamento cooperativo e métricas de progresso.
+2. Melhorar benchmarks: warm-up, múltiplas amostras, mediana e throughput.
+3. Comparar escalabilidade por quantidade de threads e tamanhos de carga.
+4. Adicionar documentação de profiling com perf/flamegraph.
+5. Avaliar otimizações após medir gargalos reais.
+6. Revisar separadamente qualquer expansão de escopo para análise criptográfica.
+
+## Limites explícitos
+
+O motor atual não emite candidatos de senha, não verifica hashes de credenciais, não tenta autenticação e não descriptografa arquivos. O benchmark mede apenas uma carga sintética de CPU e não deve ser interpretado como taxa de cracking.
 
 ## Decisões
-- Rust pela segurança de memória e ownership explícito.
-- Parser próprio para manter pequena a superfície de dependências.
-- unsafe proibido no código da aplicação.
-- Nenhuma promessa de desempenho superior ao C sem benchmark real.
+
+- Rust stable, edition 2024.
+- Ownership padrão e `unsafe` proibido.
+- Sem dependências externas desnecessárias.
+- Paralelismo com `std::thread::scope`.
+- Overflow tratado explicitamente.
+- Não alegar ganho de performance sem comparação reproduzível.

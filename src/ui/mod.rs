@@ -1,31 +1,56 @@
-use crate::{cli::Mode, config::Settings};
+use crate::{cli::Mode, config::Settings, engine::BenchmarkReport};
+
 pub fn help(mode: Mode) -> String {
     match mode {
-        Mode::Hash => format!("Cravdata - Hash Cracking Mode\n\nUsage:\n  cravdata hash [options] <target_hash>\n\nHash Options:\n  -1, --md5               Assume the target hash is MD5\n\n{}", global_options("length")),
-        Mode::File => format!("Cravdata - File Cracking Mode\n\nUsage:\n  cravdata file [options] <target_file>\n\n{}", global_options("length")),
-        Mode::Default => format!("Cravdata is a CPU-bound generative brute-force tool.\n\nUsage:\n  cravdata [options]              (Runs in default generation mode)\n  cravdata <command> [options]    (Runs in a specific mode)\n\nCommands:\n  hash                    Perform hash analysis\n  file                    Perform file analysis\n\n{}Note:\n  If no command is specified, Cravdata uses default generation mode.\n  Use \"cravdata [command] --help\" for more information about a specific mode.", global_options("length/path length")),
+        Mode::Hash => format!(
+            "Cravdata - Hash Analysis Mode\n\nUsage:\n  cravdata hash [options] <target_hash>\n\nHash analysis is reserved for a future, separately reviewed module.\n\n{}",
+            global_options()
+        ),
+        Mode::File => format!(
+            "Cravdata - File Analysis Mode\n\nUsage:\n  cravdata file [options] <target_file>\n\nFile analysis is reserved for a future, separately reviewed module.\n\n{}",
+            global_options()
+        ),
+        Mode::Default => format!(
+            "Cravdata - CPU Keyspace Benchmark\n\nUsage:\n  cravdata [options]\n\nRuns a bounded, deterministic CPU benchmark over the configured keyspace cardinality. It does not emit candidates or verify credentials.\n\n{}",
+            global_options()
+        ),
     }
 }
-fn global_options(value: &str) -> String {
-    format!("Global Options:\n  -m, --min <{value}>      Minimum password/path length (default: 1)\n  -x, --max <{value}>      Maximum password/path length (default: 3)\n  -t, --threads <num>     Number of CPU threads to use (default: 1)\n  -c, --charset <str>     Charset to use in generation\n  -v, --verbose           Enable verbose output\n  -h, --help              Display this help menu\n\nFor more information, bugs, and updates visit:\n  https://github.com/redseverity/cravdata\n")
+
+fn global_options() -> &'static str {
+    "Global Options:\n  -m, --min <length>       Minimum length (default: 1)\n  -x, --max <length>       Maximum length (default: 3)\n  -t, --threads <num>      Worker threads (default: 1)\n  -c, --charset <str>      Unique Unicode symbols (required)\n  -n, --iterations <num>   Benchmark work limit (default: 1000000)\n  -v, --verbose            Show effective configuration\n  -h, --help               Display this help menu\n\nFor more information visit:\n  https://github.com/redseverity/cravdata\n"
 }
-pub fn settings(s: &Settings) -> String {
-    let mut out = String::from("── Current Settings ────────\n");
-    let target = match s.mode { Mode::Hash => s.hash.target_hash.as_deref(), Mode::File => s.file.target_file.as_deref(), Mode::Default => None };
-    push(&mut out, "mode", s.mode.as_str(), false);
-    if s.mode != Mode::Default {
-        push(&mut out, if s.mode == Mode::Hash { "target_hash" } else { "target_file" }, target.unwrap_or(""), true);
-    }
-    out.push_str(&format!("   {:<13} {}\n", "min", s.min));
-    out.push_str(&format!("   {:<13} {}\n", "max", s.max));
-    out.push_str(&format!("   {:<13} {}\n", "threads", s.threads));
-    push(&mut out, "charset", s.charset.as_deref().unwrap_or(""), true);
-    if s.verbose { out.push_str(&format!("   {:<13} true\n", "verbose")); }
-    if s.mode == Mode::Hash && s.hash.md5 { out.push_str(&format!("   {:<13} true\n", "md5")); }
-    out.push_str("────────────────────────────\n\n");
-    out
+
+pub fn settings(settings: &Settings) -> String {
+    format!(
+        "── Current Settings ────────\n   {:<13} {}\n   {:<13} {}\n   {:<13} {}\n   {:<13} {}\n   {:<13} {}\n   {:<13} {}\n────────────────────────────\n",
+        "mode",
+        settings.mode.as_str(),
+        "min",
+        settings.min,
+        "max",
+        settings.max,
+        "threads",
+        settings.threads,
+        "iterations",
+        settings.iteration_limit,
+        "charset",
+        settings.charset.as_deref().unwrap_or("")
+    )
 }
-fn push(out: &mut String, key: &str, value: &str, quoted: bool) {
-    if quoted { out.push_str(&format!("   {key:<13} \"{value}\"\n")); }
-    else { out.push_str(&format!("   {key:<13} {value}\n")); }
+
+pub fn benchmark(report: &BenchmarkReport) -> String {
+    format!(
+        "── Benchmark Results ───────\n   {:<18} {}\n   {:<18} {}\n   {:<18} {}\n   {:<18} {:.3} ms\n   {:<18} {:#018x}\n────────────────────────────\n",
+        "keyspace_size",
+        report.keyspace_size,
+        "iterations",
+        report.iterations,
+        "workers",
+        report.workers,
+        "elapsed",
+        report.elapsed_nanos as f64 / 1_000_000.0,
+        "checksum",
+        report.checksum
+    )
 }
