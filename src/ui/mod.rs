@@ -1,27 +1,171 @@
-use crate::{cli::Mode, config::Settings, engine::BenchmarkReport};
+use crate::{
+    cli::Mode,
+    config::Settings,
+    engine::{
+        BenchmarkReport,
+        file::{FileSearchConfig, FileSearchReport},
+        hash::{HashSearchConfig, HashSearchReport},
+    },
+};
 
 pub fn help(mode: Mode) -> String {
-    match mode {
-        Mode::Hash => "Cravdata - Offline Hash Search\n\nUsage:\n  cravdata hash --algorithm sha256 --charset abc123 --min 1 --max 6 [--checkpoint state.chk] <target_hash>\n\nAlgorithms: md5, sha1, sha224, sha256, sha384, sha512\nHash mode searches the complete configured keyspace by default. Checkpoints are saved every 50,000 candidates and removed after a match or completion.\n\n".to_owned() + hash_options(),
-        Mode::File => "Cravdata - Offline Archive Password Recovery\n\nUsage:\n  cravdata file --charset abc123 --min 1 --max 6 --threads 4 [--checkpoint file.state] <archive_path>\n\nArchive formats and encryption methods are provided by libarchive; support depends on its build.\nUse only archives you own or are authorized to recover.\n\n".to_owned() + file_options(),
-        Mode::Pdf => "Cravdata - PDF Password Recovery\n\nUsage:\n  cravdata pdf --charset abc123 --min 1 --max 6 --threads 4 [--checkpoint file.state] <pdf_path>\n\nPDF password validation is provided by qpdf. Install qpdf and ensure it is available in PATH.\nUse only PDF files you own or are authorized to recover.\n\n".to_owned() + file_options(),
-        Mode::Default => "Cravdata - CPU Keyspace Benchmark\n\nUsage:\n  cravdata [options]\n\n".to_owned() + default_options(),
+    let (header, usage, mode_options) = match mode {
+        Mode::Hash => (
+            "Cravdata - Offline Hash Search",
+            "Usage:\n  cravdata hash --algorithm sha256 --charset abc123 --min 1 --max 8 [options] TARGET_DIGEST\n\nSupported direct digests: md5, sha1, sha224, sha256, sha384, sha512. PBKDF2-HMAC-SHA1, SHA256 and SHA512 require --salt and --rounds.\n",
+            "      --checkpoint <path>  Save and resume hash-search progress\n  -a, --algorithm <name>   Select digest or PBKDF2 algorithm\n      --salt <hex>         PBKDF2 salt (required for PBKDF2)\n      --rounds <count>     PBKDF2 iterations (1-10000000)\n",
+        ),
+        Mode::File => (
+            "Cravdata - Offline Protected File Search",
+            "Usage:\n  cravdata file --charset abc123 --min 1 --max 8 [options] TARGET_FILE\n\nThe format is detected automatically. Supported backends: ZIP and supported archives through libarchive, 7z through optional py7zr, PDFs through qpdf, and encrypted Office documents through optional msoffcrypto-tool.\n",
+            "      --checkpoint <path>  Save and resume file-search progress\n",
+        ),
+        Mode::Default => (
+            "Cravdata - CPU Keyspace Benchmark",
+            "Usage:\n  cravdata [options]\n\nRuns the deterministic keyspace benchmark.\n",
+            "  -n, --iterations <num>   Maximum benchmark iterations\n",
+        ),
+    };
+    format!(
+        "{header}\n\n{usage}\nOptions:\n  -m, --min <length>       Minimum candidate length (1-10000)\n  -x, --max <length>       Maximum candidate length (1-10000)\n  -t, --threads <num>      Worker threads (1-64)\n  -c, --charset <str>      Unique candidate symbols (required)\n  -q, --quiet              Suppress progress and detailed output\n  -v, --verbose            Show effective non-secret configuration\n      --json               Print a machine-readable JSON report\n      --report-json <path> Write a JSON summary without recovered passwords\n{mode_options}  -V, --version            Display version\n  -h, --help               Display this help\n\nUse only files and hashes you own or are authorized to assess.\n"
+    )
+}
+
+pub fn settings(settings: &Settings) -> String {
+    let mut output = format!(
+        "Mode: {}\nMinimum length: {}\nMaximum length: {}\nThreads: {}\nCharset symbols: {}\n",
+        settings.mode.as_str(),
+        settings.min,
+        settings.max,
+        settings.threads,
+        settings.charset.as_deref().unwrap_or("").chars().count()
+    );
+    if settings.mode == Mode::Hash {
+        output.push_str(&format!("Algorithm: {}\n", settings.hash.algorithm));
+        if let Some(salt) = settings.hash.salt.as_deref() {
+            output.push_str(&format!(
+                "Salt (hex): {salt}\nRounds: {}\n",
+                settings.hash.rounds.unwrap_or_default()
+            ));
+        }
     }
+    output
+}
+pub fn benchmark(report: &BenchmarkReport) -> String {
+    format!(
+        "Keyspace: {}\nIterations: {}\nWorkers: {}\nElapsed: {:.3} ms\nChecksum: {:#018x}\n",
+        report.keyspace_size,
+        report.iterations,
+        report.workers,
+        report.elapsed_nanos as f64 / 1_000_000.0,
+        report.checksum
+    )
 }
 
-fn default_options() -> &'static str {
-    "Options:\n  -m, --min <length>       Minimum candidate length (default: 1; max: 10000)\n  -x, --max <length>       Maximum candidate length (default: 3; max: 10000)\n  -t, --threads <num>      Worker threads (1–256)\n  -c, --charset <str>      Unique symbols (required)\n  -n, --iterations <num>   Maximum benchmark iterations (default: 1000000)\n  -v, --verbose            Show effective configuration\n  -h, --help               Display help\n"
+pub fn hash_json(
+    config: &HashSearchConfig,
+    report: &HashSearchReport,
+    include_password: bool,
+) -> String {
+    let password = if include_password {
+        report
+            .found
+            .as_deref()
+            .map(|value| format!(",\"password\":\"{}\"", escape(value)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let salt = config
+        .salt
+        .as_deref()
+        .map(|value| {
+            format!(
+                "\"{}\"",
+                value
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            )
+        })
+        .unwrap_or_else(|| "null".into());
+    format!(
+        "{{\"mode\":\"hash\",\"algorithm\":\"{}\",\"salt_hex\":{},\"rounds\":{},\"status\":\"{}\",\"keyspace\":{},\"candidates_tested\":{},\"workers\":{},\"resumed_from\":{},\"elapsed_ms\":{:.3},\"candidates_per_second\":{:.3},\"password_found\":{}{}}}",
+        escape(&config.algorithm),
+        salt,
+        config
+            .rounds
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "null".into()),
+        if report.found.is_some() {
+            "match"
+        } else {
+            "exhausted"
+        },
+        report.keyspace,
+        report.tested,
+        report.workers,
+        report.resumed_from,
+        report.elapsed_nanos as f64 / 1_000_000.0,
+        report.tested as f64 / (report.elapsed_nanos as f64 / 1_000_000_000.0).max(0.000_001),
+        report.found.is_some(),
+        password
+    )
 }
-fn hash_options() -> &'static str {
-    "Options:\n  -m, --min <length>       Minimum candidate length (default: 1; max: 10000)\n  -x, --max <length>       Maximum candidate length (default: 3; max: 10000)\n  -t, --threads <num>      Worker threads (1–256)\n  -c, --charset <str>      Unique symbols (required)\n      --checkpoint <path>  Save and resume hash-search progress\n  -a, --algorithm <name>   md5, sha1, sha224, sha256, sha384 or sha512\n  -h, --help               Display help\n"
+pub fn file_json(
+    config: &FileSearchConfig,
+    report: &FileSearchReport,
+    include_password: bool,
+) -> String {
+    let password = if include_password {
+        report
+            .found
+            .as_deref()
+            .map(|value| format!(",\"password\":\"{}\"", escape(value)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!(
+        "{{\"mode\":\"file\",\"target\":\"{}\",\"format\":\"{}\",\"status\":\"{}\",\"keyspace\":{},\"candidates_tested\":{},\"workers\":{},\"resumed_from\":{},\"elapsed_ms\":{:.3},\"candidates_per_second\":{:.3},\"password_found\":{}{}}}",
+        escape(&config.path),
+        report.format.as_str(),
+        if report.found.is_some() {
+            "match"
+        } else {
+            "exhausted"
+        },
+        report.keyspace,
+        report.tested,
+        report.workers,
+        report.resumed_from,
+        report.elapsed_nanos as f64 / 1_000_000.0,
+        report.tested as f64 / (report.elapsed_nanos as f64 / 1_000_000_000.0).max(0.000_001),
+        report.found.is_some(),
+        password
+    )
 }
-fn file_options() -> &'static str {
-    "Options:\n  -m, --min <length>       Minimum candidate length (default: 1; max: 10000)\n  -x, --max <length>       Maximum candidate length (default: 3; max: 10000)\n  -t, --threads <num>      Worker threads (1–256)\n  -c, --charset <str>      Unique symbols (required)\n      --checkpoint <path>  Save and resume search progress\n  -h, --help               Display help\n"
+fn escape(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            value if value.is_control() => output.push_str(&format!("\\u{:04x}", value as u32)),
+            value => output.push(value),
+        }
+    }
+    output
 }
 
-pub fn settings(s: &Settings) -> String {
-    format!("mode: {}\nmin: {}\nmax: {}\nthreads: {}\ncharset: {}\n", s.mode.as_str(), s.min, s.max, s.threads, s.charset.as_deref().unwrap_or(""))
-}
-pub fn benchmark(r: &BenchmarkReport) -> String {
-    format!("Keyspace: {}\nIterations: {}\nWorkers: {}\nElapsed: {:.3} ms\nChecksum: {:#018x}\n", r.keyspace_size, r.iterations, r.workers, r.elapsed_nanos as f64 / 1_000_000.0, r.checksum)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn json_escapes_control_characters() {
+        assert_eq!(escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
+    }
 }

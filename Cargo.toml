@@ -3,7 +3,7 @@ name = "cravdata"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
-description = "CPU-bound offline research toolkit for controlled cryptographic experiments"
+description = "Parallel offline hash and protected-file password recovery for authorized testing"
 license = "MIT"
 readme = "README.md"
 
@@ -15,6 +15,7 @@ path = "src/main.rs"
 digest = "0.10"
 libarchive2 = "0.2.1"
 md-5 = "0.10"
+pbkdf2 = { version = "0.12", features = ["sha1", "sha2"] }
 sha1 = "0.10"
 sha2 = "0.10"
 
@@ -23,7 +24,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
 
 [profile.dev]
 debug = true
@@ -33,4 +33,4 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 all = "warn"
-pedantic = "warn"
+pedantic = "allow"

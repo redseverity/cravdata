@@ -1,18 +1,19 @@
 CARGO ?= cargo
 PROFILE ?= release
 BIN := target/$(PROFILE)/cravdata
-.PHONY: build start clean test lint fmt-check debug
+.PHONY: build start clean test lint fmt-check debug quality
 build:
-	$(CARGO) build --profile $(PROFILE)
+	$(CARGO) build --locked --profile $(PROFILE)
 start: build
 	./$(BIN) --help
 debug:
-	$(CARGO) build
+	$(CARGO) build --locked
 test:
-	$(CARGO) test
+	$(CARGO) test --locked --all-targets
 lint:
-	$(CARGO) clippy --all-targets --all-features -- -D warnings
+	$(CARGO) clippy --locked --all-targets --all-features -- -D warnings
 fmt-check:
 	$(CARGO) fmt --all -- --check
+quality: fmt-check test lint build
 clean:
 	$(CARGO) clean

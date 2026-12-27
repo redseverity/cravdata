@@ -1,9 +1,17 @@
 mod parser;
-pub use parser::{parse, CliAction};
+pub use parser::{CliAction, parse};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode { Default, Hash, File, Pdf }
+pub enum Mode {
+    Default,
+    Hash,
+    File,
+}
 impl Mode {
     pub const fn as_str(self) -> &'static str {
-        match self { Self::Default => "default", Self::Hash => "hash", Self::File => "file", Self::Pdf => "pdf" }
+        match self {
+            Self::Default => "benchmark",
+            Self::Hash => "hash",
+            Self::File => "file",
+        }
     }
 }

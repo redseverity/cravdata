@@ -1,43 +1,31 @@
-# Roadmap and design decisions
+# Roadmap
 
-## Completed
+## Implemented
 
-- Migrated the CLI and configuration layer from C to Rust.
-- Added a custom argument parser and centralized validation.
-- Implemented checked `u128` keyspace cardinality calculations.
-- Added Unicode character-set validation (non-empty, no duplicate symbols).
-- Implemented a deterministic parallel CPU benchmark.
-- Added offline candidate search for direct MD5 and SHA-family digests.
-- Added encrypted archive password verification through libarchive.
-- Added encrypted PDF password verification through qpdf.
-- Added configurable character sets, candidate lengths, and worker counts.
-- Added atomic checkpoint persistence and resume support for hash and file searches.
-- Added unit and integration test coverage.
+- Rust CLI with benchmark, `hash`, and unified `file` modes.
+- Shared candidate-space model and bounded parallel executor for hash and file validators.
+- MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512 direct digest verification.
+- PBKDF2-HMAC-SHA1, PBKDF2-HMAC-SHA256, and PBKDF2-HMAC-SHA512 with explicit salt and iteration parameters.
+- libarchive encrypted ZIP/archive validation, py7zr 7z validation, and qpdf PDF validation.
+- Optional Office validation through msoffcrypto-tool.
+- Format signature detection and fail-closed rejection of unsupported, unreadable, or unencrypted inputs.
+- Bounded 120-second execution time for external PDF, 7z, and Office validators; timeouts abort the batch and preserve the checkpoint.
+- Reusable candidate buffers, streaming archive reads, and per-mode throughput reporting.
+- Versioned SHA-256-checksummed checkpoints, content fingerprints, atomic writes, sidecar locks, and resume validation.
+- `--version`, `--quiet`, `--verbose`, `--json`, and `--report-json`.
+- Unit/integration tests and GitHub Actions quality workflow.
 
-## Planned improvements
+## Next improvements
 
-1. Add cooperative cancellation and live progress reporting.
-2. Improve benchmark methodology with warm-up, repeated samples, median runtime, and throughput.
-3. Measure scaling across worker counts and workload sizes.
-4. Add profiling documentation using tools such as `perf` and flamegraphs.
-5. Evaluate optimizations only after measuring real bottlenecks.
-6. Consider format-specific verifiers for password-protected Office documents.
+1. Replace per-candidate qpdf and Office process startup with a maintained in-process or persistent backend, after measuring correctness and throughput.
+2. Add fixture-backed compatibility tests for more libarchive formats and encryption variants across supported distributions.
+3. Add optional Office integration fixtures covering the encryption schemes supported by msoffcrypto-tool.
+4. Add graceful cancellation so SIGINT can finish the active batch and persist progress immediately.
+5. Add structured tracing and benchmark baselines for candidate decoding, digest throughput, archive validation, and external validators.
+6. Evaluate additional hash formats only with explicit salt/parameter parsing and test vectors.
 
-## Explicit limitations
+## Deliberate constraints
 
-- Keyspace cardinality is limited to `u128`.
-- Hash mode currently supports direct unsalted MD5 and SHA-family digests; bcrypt, scrypt, Argon2, PBKDF2, and salted or parameterized schemes are not implemented.
-- File mode depends on the formats and encryption methods enabled in the linked libarchive build.
-- PDF mode requires qpdf to be installed and available in PATH.
-- Password-protected Office documents are not currently supported.
-- Recovery is limited by the configured keyspace and available hardware; finding a password is not guaranteed.
-
-## Design decisions
-
-- Rust stable, edition 2024.
-- Standard ownership and borrowing; unsafe code is forbidden.
-- Avoid unnecessary dependencies.
-- Use `std::thread::scope` for scoped parallelism.
-- Handle arithmetic overflow explicitly.
-- Do not claim performance improvements without reproducible measurements.
-- Use the software only with files and hashes you own or are authorized to assess.
+- New file formats must be added as internal validators behind `file`, never as new CLI subcommands.
+- Do not advertise a format or encryption mode without a reproducible fixture test or a clearly stated native-backend dependency.
+- Do not log candidate passwords or include them in saved report files.

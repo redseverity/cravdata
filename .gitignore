@@ -10,3 +10,13 @@
 # python
 __pycache__/
 target/
+
+# cravdata runtime state
+*.state
+*.checkpoint
+*.state.lock
+*.checkpoint.lock
+*.tmp.*
+
+# Local Python validator environment
+.venv/

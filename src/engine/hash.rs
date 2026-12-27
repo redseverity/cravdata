@@ -1,200 +1,401 @@
 use digest::Digest;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
-use std::thread;
 use std::time::Instant;
 
-const CHECKPOINT_BATCH: u128 = 50_000;
+use super::{candidate::CandidateSpace, checkpoint, executor::execute_batch, progress::Progress};
 
 #[derive(Debug, Clone)]
 pub struct HashSearchConfig {
-    pub algorithm: String, pub target: String, pub charset: String,
-    pub min_len: usize, pub max_len: usize, pub threads: usize,
+    pub algorithm: String,
+    pub target: String,
+    pub salt: Option<Vec<u8>>,
+    pub rounds: Option<u32>,
+    pub charset: String,
+    pub min_len: usize,
+    pub max_len: usize,
+    pub threads: usize,
     pub checkpoint_path: Option<String>,
+    pub quiet: bool,
 }
-#[derive(Debug)]
+
+#[derive(Debug, Clone)]
 pub struct HashSearchReport {
-    pub found: Option<String>, pub tested: u128, pub keyspace: u128,
-    pub elapsed_nanos: u128, pub workers: usize, pub limit_reached: bool,
+    pub found: Option<String>,
+    pub tested: u128,
+    pub keyspace: u128,
+    pub elapsed_nanos: u128,
+    pub workers: usize,
     pub resumed_from: u128,
 }
+
 #[derive(Debug)]
-pub enum HashSearchError { Invalid(String), Overflow, WorkerPanicked, Io(String), CheckpointFormat, CheckpointMismatch }
+pub enum HashSearchError {
+    Invalid(String),
+    Candidate(String),
+    Checkpoint(String),
+    Worker(String),
+    Overflow,
+}
 impl std::fmt::Display for HashSearchError {
-    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(s)=>f.write_str(s),
-            Self::Overflow=>f.write_str("keyspace exceeds u128 capacity"),
-            Self::WorkerPanicked=>f.write_str("search worker panicked"),
-            Self::Io(s)=>write!(f,"checkpoint I/O error: {s}"),
-            Self::CheckpointFormat=>f.write_str("checkpoint file is invalid or corrupted"),
-            Self::CheckpointMismatch=>f.write_str("checkpoint parameters do not match this search (algorithm, target, charset or lengths)"),
+            Self::Invalid(value)
+            | Self::Candidate(value)
+            | Self::Checkpoint(value)
+            | Self::Worker(value) => f.write_str(value),
+            Self::Overflow => f.write_str("search counter exceeds u128 capacity"),
         }
     }
 }
 impl std::error::Error for HashSearchError {}
 
-pub fn search(c:&HashSearchConfig)->Result<HashSearchReport,HashSearchError>{
-    let chars:Vec<char>=c.charset.chars().collect();
-    if chars.is_empty() || c.min_len==0 || c.min_len>c.max_len { return Err(HashSearchError::Invalid("invalid charset or length range".into())); }
-    let mut uniq=chars.clone(); uniq.sort_unstable(); uniq.dedup();
-    if uniq.len()!=chars.len(){return Err(HashSearchError::Invalid("charset contains duplicate symbols".into()));}
-    if !matches!(c.algorithm.as_str(),"md5"|"sha1"|"sha224"|"sha256"|"sha384"|"sha512") {
-        return Err(HashSearchError::Invalid("unsupported hash algorithm".into()));
+pub fn search(config: &HashSearchConfig) -> Result<HashSearchReport, HashSearchError> {
+    let space = CandidateSpace::new(&config.charset, config.min_len, config.max_len)
+        .map_err(|error| HashSearchError::Candidate(error.to_string()))?;
+    let target = decode_hex(&config.target).ok_or_else(|| {
+        HashSearchError::Invalid("target digest must be valid hexadecimal".into())
+    })?;
+    let expected_length = digest_length(&config.algorithm)
+        .ok_or_else(|| HashSearchError::Invalid("unsupported hash algorithm".into()))?;
+    let is_pbkdf2 = matches!(
+        config.algorithm.as_str(),
+        "pbkdf2-sha1" | "pbkdf2-sha256" | "pbkdf2-sha512"
+    );
+    if is_pbkdf2 {
+        if config
+            .salt
+            .as_deref()
+            .is_none_or(|salt| salt.is_empty() || salt.len() > 1_024)
+        {
+            return Err(HashSearchError::Invalid(
+                "PBKDF2 requires a non-empty salt".into(),
+            ));
+        }
+        if !config
+            .rounds
+            .is_some_and(|value| (1..=10_000_000).contains(&value))
+        {
+            return Err(HashSearchError::Invalid(
+                "PBKDF2 rounds must be between 1 and 10000000".into(),
+            ));
+        }
+    } else if config.salt.is_some() || config.rounds.is_some() {
+        return Err(HashSearchError::Invalid(
+            "salt and rounds are only valid with PBKDF2 algorithms".into(),
+        ));
     }
-    let mut total=0u128; let mut power=1u128;
-    for len in 1..=c.max_len { power=power.checked_mul(chars.len() as u128).ok_or(HashSearchError::Overflow)?; if len>=c.min_len {total=total.checked_add(power).ok_or(HashSearchError::Overflow)?;} }
-    let limit=total;
-    let workers=c.threads.max(1).min(256);
-    let checkpoint=c.checkpoint_path.as_deref().map(PathBuf::from);
-    let mut next=if let Some(path)=checkpoint.as_deref() {
-        if path.exists() { load_checkpoint(path,c,total)? } else { 0 }
-    } else { 0 };
-    if next>total {return Err(HashSearchError::CheckpointFormat);}
-    let resumed_from=next;
-    let started=Instant::now();
-    let mut found_result=None;
-    let mut tested_this_run=0u128;
+    if target.len() != expected_length {
+        return Err(HashSearchError::Invalid(format!(
+            "{} requires a {}-byte hexadecimal digest",
+            config.algorithm, expected_length
+        )));
+    }
+    let checkpoint_path = config.checkpoint_path.as_deref().map(PathBuf::from);
+    let fingerprint = checkpoint_fingerprint(config);
+    let _checkpoint_lock = checkpoint_path
+        .as_deref()
+        .map(checkpoint::CheckpointLock::acquire)
+        .transpose()
+        .map_err(|error| HashSearchError::Checkpoint(error.to_string()))?;
+    let mut next = if let Some(path) = checkpoint_path.as_deref().filter(|path| path.exists()) {
+        checkpoint::load(path, "hash", &fingerprint, space.size())
+            .map_err(|error| HashSearchError::Checkpoint(error.to_string()))?
+    } else {
+        0
+    };
+    let resumed_from = next;
+    let started = Instant::now();
+    let mut progress = Progress::new(config.quiet, next);
+    let mut found = None;
+    let mut tested_this_run = 0_u128;
+    let workers = config
+        .threads
+        .clamp(1, crate::limits::MAX_WORKERS)
+        .min(space.size().min(crate::limits::CHECKPOINT_BATCH_SIZE) as usize)
+        .max(1);
 
-    while next<limit {
-        let end=if checkpoint.is_some() { next.saturating_add(CHECKPOINT_BATCH).min(limit) } else { limit };
-        let stop=AtomicBool::new(false);
-        let found=Mutex::new(None::<String>);
-        let batch_workers=workers.min((end-next) as usize).max(1);
-        let batch_tested=thread::scope(|scope|{
-            let mut handles=Vec::new();
-            for w in 0..batch_workers {
-                let start=next+(end-next)*w as u128/batch_workers as u128;
-                let worker_end=next+(end-next)*(w+1) as u128/batch_workers as u128;
-                let chars=&chars; let stop=&stop; let found=&found; let algorithm=&c.algorithm; let target=&c.target;
-                handles.push(scope.spawn(move||{
-                    let mut count=0u128;
-                    for idx in start..worker_end {
-                        if stop.load(Ordering::Relaxed){break;}
-                        let candidate=decode(idx,chars,c.min_len,c.max_len);
-                        let digest=hash(algorithm,candidate.as_bytes()).expect("algorithm validated");
-                        count+=1;
-                        if digest.eq_ignore_ascii_case(target) {
-                            let mut slot=found.lock().unwrap_or_else(|e|e.into_inner());
-                            if slot.is_none(){*slot=Some(candidate);stop.store(true,Ordering::Relaxed);}
-                            break;
-                        }
-                    }
-                    count
-                }));
-            }
-            let mut count=0u128;
-            for h in handles {count=count.checked_add(h.join().map_err(|_|HashSearchError::WorkerPanicked)?).ok_or(HashSearchError::Overflow)?;}
-            Ok::<u128,HashSearchError>(count)
-        })?;
-        tested_this_run=tested_this_run.checked_add(batch_tested).ok_or(HashSearchError::Overflow)?;
-        found_result=found.into_inner().unwrap_or_else(|e|e.into_inner());
-        if found_result.is_some(){break;}
-        next=end;
-        if let Some(path)=checkpoint.as_deref(){save_checkpoint(path,c,total,next)?;}
+    while next < space.size() {
+        let end = next
+            .saturating_add(crate::limits::CHECKPOINT_BATCH_SIZE)
+            .min(space.size());
+        let batch = execute_batch(&space, next, end, workers, &|candidate| {
+            Ok(digest_matches(
+                &config.algorithm,
+                candidate.as_bytes(),
+                &target,
+                config.salt.as_deref(),
+                config.rounds,
+            ))
+        })
+        .map_err(|error| HashSearchError::Worker(error.to_string()))?;
+        tested_this_run = tested_this_run
+            .checked_add(batch.tested)
+            .ok_or(HashSearchError::Overflow)?;
+        next = end;
+        progress.update(resumed_from + tested_this_run, space.size());
+        if batch.found.is_some() {
+            found = batch.found;
+            break;
+        }
+        if let Some(path) = checkpoint_path.as_deref() {
+            checkpoint::save(path, "hash", &fingerprint, space.size(), next)
+                .map_err(|error| HashSearchError::Checkpoint(error.to_string()))?;
+        }
     }
-
-    let total_tested=resumed_from.checked_add(tested_this_run).ok_or(HashSearchError::Overflow)?;
-    if let Some(path)=checkpoint.as_deref() {
-        if found_result.is_some() || next>=total { remove_checkpoint(path); }
-        else { save_checkpoint(path,c,total,next)?; }
+    progress.finish();
+    if let Some(path) = checkpoint_path.as_deref() {
+        if found.is_some() || next >= space.size() {
+            remove_checkpoint(path);
+        }
     }
-    let limit_reached=false;
-    Ok(HashSearchReport{
-        found:found_result,tested:total_tested,keyspace:total,
-        elapsed_nanos:started.elapsed().as_nanos(),workers,
-        limit_reached,
+    let tested = tested_this_run;
+    Ok(HashSearchReport {
+        found,
+        tested,
+        keyspace: space.size(),
+        elapsed_nanos: started.elapsed().as_nanos(),
+        workers,
         resumed_from,
     })
 }
 
-fn checkpoint_contents(c:&HashSearchConfig,total:u128,next:u128)->String {
-    format!("CRAVDATA_CHECKPOINT_1\n{total}\n{next}\n{}\n{}\n{}\n{}\n{}\n",
-        hex_encode(c.algorithm.as_bytes()),hex_encode(c.target.as_bytes()),
-        hex_encode(c.charset.as_bytes()),c.min_len,c.max_len)
-}
-fn save_checkpoint(path:&Path,c:&HashSearchConfig,total:u128,next:u128)->Result<(),HashSearchError>{
-    let mut tmp=path.as_os_str().to_os_string();tmp.push(".tmp");let tmp=PathBuf::from(tmp);
-    let data=checkpoint_contents(c,total,next);
-    let mut file=OpenOptions::new().create(true).truncate(true).write(true).open(&tmp).map_err(io_error)?;
-    file.write_all(data.as_bytes()).map_err(io_error)?;
-    file.sync_all().map_err(io_error)?;
-    fs::rename(&tmp,path).map_err(io_error)?;
-    if let Some(parent)=path.parent().filter(|p|!p.as_os_str().is_empty()) {
-        if let Ok(dir)=File::open(parent){let _=dir.sync_all();}
-    }
-    Ok(())
-}
-fn load_checkpoint(path:&Path,c:&HashSearchConfig,total:u128)->Result<u128,HashSearchError>{
-    let mut data=String::new();File::open(path).map_err(io_error)?.read_to_string(&mut data).map_err(io_error)?;
-    let lines:Vec<&str>=data.lines().collect();
-    if lines.len()!=8 || lines[0]!="CRAVDATA_CHECKPOINT_1" {return Err(HashSearchError::CheckpointFormat);}
-    let stored_total=lines[1].parse::<u128>().map_err(|_|HashSearchError::CheckpointFormat)?;
-    let next=lines[2].parse::<u128>().map_err(|_|HashSearchError::CheckpointFormat)?;
-    let algorithm=hex_decode(lines[3])?;let target=hex_decode(lines[4])?;let charset=hex_decode(lines[5])?;
-    let min=lines[6].parse::<usize>().map_err(|_|HashSearchError::CheckpointFormat)?;
-    let max=lines[7].parse::<usize>().map_err(|_|HashSearchError::CheckpointFormat)?;
-    if stored_total!=total || algorithm!=c.algorithm || target!=c.target || charset!=c.charset || min!=c.min_len || max!=c.max_len {
-        return Err(HashSearchError::CheckpointMismatch);
-    }
-    if next>total{return Err(HashSearchError::CheckpointFormat);}
-    Ok(next)
-}
-fn remove_checkpoint(path:&Path){
-    let _=fs::remove_file(path);
-    let mut tmp=path.as_os_str().to_os_string();tmp.push(".tmp");let _=fs::remove_file(PathBuf::from(tmp));
-}
-fn io_error(e:std::io::Error)->HashSearchError{HashSearchError::Io(e.to_string())}
-fn hex_encode(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
-fn hex_decode(value:&str)->Result<String,HashSearchError>{
-    if value.len()%2!=0{return Err(HashSearchError::CheckpointFormat);}
-    let mut bytes=Vec::with_capacity(value.len()/2);
-    for pair in value.as_bytes().chunks_exact(2){
-        let s=std::str::from_utf8(pair).map_err(|_|HashSearchError::CheckpointFormat)?;
-        bytes.push(u8::from_str_radix(s,16).map_err(|_|HashSearchError::CheckpointFormat)?);
-    }
-    String::from_utf8(bytes).map_err(|_|HashSearchError::CheckpointFormat)
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn decode(mut index:u128,chars:&[char],min:usize,max:usize)->String{
-    let base=chars.len() as u128;
-    let mut len=min;
-    loop { let count=base.pow(len as u32); if index<count {break;} index-=count; len+=1; if len>max{return String::new();} }
-    let mut out=vec![chars[0];len];
-    for pos in (0..len).rev(){out[pos]=chars[(index%base) as usize];index/=base;}
-    out.into_iter().collect()
+fn checkpoint_fingerprint(config: &HashSearchConfig) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        config.algorithm,
+        config.target.to_ascii_lowercase(),
+        config.salt.as_deref().map(hex_encode).unwrap_or_default(),
+        config.rounds.unwrap_or_default(),
+        config.charset,
+        config.min_len,
+        config.max_len
+    )
 }
-fn hash(algorithm:&str,data:&[u8])->Option<String>{
-    let bytes:Vec<u8>=match algorithm {
-        "md5"=>md5::Md5::digest(data).to_vec(),
-        "sha1"=>sha1::Sha1::digest(data).to_vec(),
-        "sha224"=>sha2::Sha224::digest(data).to_vec(),
-        "sha256"=>sha2::Sha256::digest(data).to_vec(),
-        "sha384"=>sha2::Sha384::digest(data).to_vec(),
-        "sha512"=>sha2::Sha512::digest(data).to_vec(),
-        _=>return None,
-    };
-    Some(hex_encode(&bytes))
+
+fn digest_length(algorithm: &str) -> Option<usize> {
+    Some(match algorithm {
+        "md5" => 16,
+        "sha1" | "pbkdf2-sha1" => 20,
+        "sha224" => 28,
+        "sha256" | "pbkdf2-sha256" => 32,
+        "sha384" => 48,
+        "sha512" | "pbkdf2-sha512" => 64,
+        _ => return None,
+    })
+}
+fn digest_matches(
+    algorithm: &str,
+    data: &[u8],
+    target: &[u8],
+    salt: Option<&[u8]>,
+    rounds: Option<u32>,
+) -> bool {
+    match algorithm {
+        "md5" => md5::Md5::digest(data).as_slice() == target,
+        "sha1" => sha1::Sha1::digest(data).as_slice() == target,
+        "sha224" => sha2::Sha224::digest(data).as_slice() == target,
+        "sha256" => sha2::Sha256::digest(data).as_slice() == target,
+        "sha384" => sha2::Sha384::digest(data).as_slice() == target,
+        "sha512" => sha2::Sha512::digest(data).as_slice() == target,
+        "pbkdf2-sha1" => {
+            let (Some(salt), Some(rounds)) = (salt, rounds) else {
+                return false;
+            };
+            let mut output = [0_u8; 20];
+            pbkdf2::pbkdf2_hmac::<sha1::Sha1>(data, salt, rounds, &mut output);
+            output.as_slice() == target
+        }
+        "pbkdf2-sha256" => {
+            let (Some(salt), Some(rounds)) = (salt, rounds) else {
+                return false;
+            };
+            let mut output = [0_u8; 32];
+            pbkdf2::pbkdf2_hmac::<sha2::Sha256>(data, salt, rounds, &mut output);
+            output.as_slice() == target
+        }
+        "pbkdf2-sha512" => {
+            let (Some(salt), Some(rounds)) = (salt, rounds) else {
+                return false;
+            };
+            let mut output = [0_u8; 64];
+            pbkdf2::pbkdf2_hmac::<sha2::Sha512>(data, salt, rounds, &mut output);
+            output.as_slice() == target
+        }
+        _ => false,
+    }
+}
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if value.len() % 2 != 0 {
+        return None;
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(text, 16).ok()
+        })
+        .collect()
+}
+fn remove_checkpoint(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(format!(".tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(PathBuf::from(temporary));
 }
 
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
-    use std::time::{SystemTime,UNIX_EPOCH};
-    fn config(_unlimited:bool)->HashSearchConfig{HashSearchConfig{algorithm:"md5".into(),target:"00000000000000000000000000000000".into(),charset:"ab".into(),min_len:1,max_len:3,threads:2,checkpoint_path:None}}
-    fn temp_path()->PathBuf{std::env::temp_dir().join(format!("cravdata-checkpoint-{}-{}.state",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()))}
-    #[test] fn finds_known_sha256(){let r=search(&HashSearchConfig{algorithm:"sha256".into(),target:"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),charset:"abc".into(),min_len:1,max_len:3,threads:2,checkpoint_path:None}).unwrap();assert_eq!(r.found.as_deref(),Some("abc"));}
-    #[test] fn hash_search_is_unlimited_by_default(){let r=search(&config(true)).unwrap();assert!(r.found.is_none());assert!(!r.limit_reached);assert_eq!(r.tested,14);}
-    #[test] fn checkpoint_resumes_and_validates_configuration(){
-        let path=temp_path();let mut c=config(false);c.checkpoint_path=Some(path.to_string_lossy().into_owned());
-        save_checkpoint(&path,&c,14,3).unwrap();assert!(path.exists());
-        let second=search(&c).unwrap();assert_eq!(second.resumed_from,3);assert_eq!(second.tested,14);assert!(!path.exists());
+    fn config() -> HashSearchConfig {
+        HashSearchConfig {
+            algorithm: "sha256".into(),
+            target: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+            salt: None,
+            rounds: None,
+            charset: "abc".into(),
+            min_len: 1,
+            max_len: 3,
+            threads: 2,
+            checkpoint_path: None,
+            quiet: true,
+        }
     }
-    #[test] fn checkpoint_rejects_changed_charset(){
-        let path=temp_path();let mut c=config(false);c.checkpoint_path=Some(path.to_string_lossy().into_owned());
-        save_checkpoint(&path,&c,14,3).unwrap();c.charset="xyz".into();
-        assert!(matches!(search(&c),Err(HashSearchError::CheckpointMismatch)));remove_checkpoint(&path);
+    #[test]
+    fn finds_known_sha256_candidate() {
+        assert_eq!(search(&config()).unwrap().found.as_deref(), Some("abc"));
+    }
+    #[test]
+    fn supports_every_advertised_digest_algorithm() {
+        let vectors = [
+            ("md5", "900150983cd24fb0d6963f7d28e17f72"),
+            ("sha1", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+            (
+                "sha224",
+                "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7",
+            ),
+            (
+                "sha256",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                "sha384",
+                "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+            ),
+            (
+                "sha512",
+                "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+            ),
+        ];
+        for (algorithm, target) in vectors {
+            let mut value = config();
+            value.algorithm = algorithm.into();
+            value.target = target.into();
+            assert_eq!(
+                search(&value).unwrap().found.as_deref(),
+                Some("abc"),
+                "{algorithm}"
+            );
+        }
+    }
+    #[test]
+    fn verifies_pbkdf2_sha1_and_sha256_test_vectors() {
+        let vectors = [
+            ("pbkdf2-sha1", "0c60c80f961f0e71f3a9b524af6012062fe037a6"),
+            (
+                "pbkdf2-sha256",
+                "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+            ),
+            (
+                "pbkdf2-sha512",
+                "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce",
+            ),
+        ];
+        for (algorithm, target) in vectors {
+            let value = HashSearchConfig {
+                algorithm: algorithm.into(),
+                target: target.into(),
+                salt: Some(b"salt".to_vec()),
+                rounds: Some(1),
+                charset: "pasword".into(),
+                min_len: 8,
+                max_len: 8,
+                threads: 2,
+                checkpoint_path: None,
+                quiet: true,
+            };
+            assert_eq!(
+                search(&value).unwrap().found.as_deref(),
+                Some("password"),
+                "{algorithm}"
+            );
+        }
+    }
+    #[test]
+    fn resumes_from_checkpoint_without_skipping_the_match() {
+        let mut value = config();
+        value.checkpoint_path = Some(
+            std::env::temp_dir()
+                .join(format!("cravdata-hash-resume-{}.state", std::process::id()))
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let path = PathBuf::from(value.checkpoint_path.as_deref().unwrap());
+        let space = CandidateSpace::new(&value.charset, value.min_len, value.max_len).unwrap();
+        checkpoint::save(
+            &path,
+            "hash",
+            &checkpoint_fingerprint(&value),
+            space.size(),
+            12,
+        )
+        .unwrap();
+        let report = search(&value).unwrap();
+        assert_eq!(report.found.as_deref(), Some("abc"));
+        assert_eq!(report.resumed_from, 12);
+        assert!(!path.exists());
+    }
+    #[test]
+    fn pbkdf2_checkpoint_fingerprint_includes_salt_and_rounds() {
+        let mut value = HashSearchConfig {
+            algorithm: "pbkdf2-sha256".into(),
+            target: "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b".into(),
+            salt: Some(b"salt".to_vec()),
+            rounds: Some(1),
+            charset: "pasword".into(),
+            min_len: 8,
+            max_len: 8,
+            threads: 2,
+            checkpoint_path: None,
+            quiet: true,
+        };
+        let fingerprint = checkpoint_fingerprint(&value);
+        value.rounds = Some(2);
+        assert_ne!(fingerprint, checkpoint_fingerprint(&value));
+        value.rounds = Some(1);
+        value.salt = Some(b"other".to_vec());
+        assert_ne!(fingerprint, checkpoint_fingerprint(&value));
+    }
+    #[test]
+    fn rejects_digest_with_wrong_length() {
+        let mut value = config();
+        value.target = "abcd".into();
+        assert!(search(&value).unwrap_err().to_string().contains("32-byte"));
+    }
+    #[test]
+    fn rejects_non_hexadecimal_digest() {
+        let mut value = config();
+        value.target = "zz".into();
+        assert!(search(&value).is_err());
+    }
+    #[test]
+    fn searches_complete_keyspace_when_no_match_exists() {
+        let mut value = config();
+        value.target = "00".repeat(32);
+        assert_eq!(search(&value).unwrap().tested, 39);
     }
 }

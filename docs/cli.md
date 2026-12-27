@@ -1,61 +1,84 @@
-# CLI and configuration
+# CLI reference
 
-## Default mode: keyspace benchmark
+## Modes
 
-The default mode runs a deterministic CPU benchmark. It requires `--charset` and accepts the following options:
-
-| Option | Rule |
+| Invocation | Purpose |
 |---|---|
-| `-m, --min` | Integer from 1 to 10,000 |
-| `-x, --max` | Integer from 1 to 10,000 |
-| `-t, --threads` | Integer from 1 to 256 |
-| `-c, --charset` | Non-empty string with no duplicate Unicode symbols |
-| `-n, --iterations` | Positive integer; defaults to 1,000,000 |
-| `-v, --verbose` | Print the effective configuration |
-| `-h, --help` | Display help |
+| `cravdata [options]` | Deterministic CPU keyspace benchmark |
+| `cravdata hash [options] TARGET_DIGEST` | Offline search against a direct digest |
+| `cravdata file [options] TARGET_FILE` | Password verification for supported protected file formats |
 
-Example:
+PDF, ZIP, 7z, RAR, and Office inputs all use `file`. There are no format-specific CLI subcommands. A recognized archive that the linked libarchive backend cannot inspect is rejected as an error; it is never reported as an exhausted password search.
 
-```bash
-cravdata --charset abc123 --min 1 --max 5 --threads 4 --iterations 250000 --verbose
-```
+## Shared options
 
-## PDF mode
+| Option | Description |
+|---|---|
+| `-m, --min <length>` | Minimum candidate length (1–10,000) |
+| `-x, --max <length>` | Maximum candidate length (1–10,000) |
+| `-t, --threads <count>` | Worker count (1–64) |
+| `-c, --charset <symbols>` | Required unique Unicode symbols |
+| `-q, --quiet` | Suppress progress and detailed summaries |
+| `-v, --verbose` | Print effective non-secret configuration |
+| `--json` | Print machine-readable JSON to stdout |
+| `--report-json <path>` | Atomically write a JSON summary without recovered password |
+| `-V, --version` | Print version |
+| `-h, --help` | Print help |
 
-PDF mode searches encrypted PDF documents using `qpdf` as the password verifier. The `qpdf` executable must be installed and available in `PATH`.
-
-```bash
-cravdata pdf --charset abc123 --min 1 --max 6 --threads 4 [--checkpoint pdf.state] <pdf_path>
-```
-
-Both user and owner passwords accepted by qpdf may validate. PDF mode uses the same charset, length, thread, and checkpoint options as file mode.
+The charset cannot contain NUL, carriage return, or newline characters. This keeps line-oriented password input to external validators unambiguous.
 
 ## Hash mode
 
-Hash mode performs an offline search across the complete configured keyspace. It requires a hexadecimal target digest and `--charset`.
-
 ```bash
-cravdata hash --algorithm sha256 --charset abc123 --min 1 --max 8 --threads 4 --checkpoint hash.state TARGET_DIGEST
+cravdata hash --algorithm sha256 --charset abc123 --min 1 --max 8 --threads 4 TARGET_DIGEST
 ```
 
-Supported algorithms: `md5`, `sha1`, `sha224`, `sha256`, `sha384`, and `sha512`. `--iterations` is available only in benchmark mode. Checkpoints are saved after completed batches and allow a search to resume.
+Supported direct algorithms: `md5`, `sha1`, `sha224`, `sha256`, `sha384`, and `sha512`. Digest length and hexadecimal encoding are validated before the search begins. PBKDF2-HMAC-SHA1, PBKDF2-HMAC-SHA256, and PBKDF2-HMAC-SHA512 are also supported with explicit parameters:
+
+```bash
+cravdata hash --algorithm pbkdf2-sha256 --salt 73616c74 --rounds 600000 --charset abc123 --min 1 --max 8 TARGET_DERIVED_KEY
+```
+
+`--salt` is a non-empty hexadecimal byte string and `--rounds` must be between 1 and 10,000,000. These options are required for PBKDF2 and rejected for direct digest algorithms. bcrypt, scrypt, Argon2, and other PBKDF2 PRFs are not implemented.
 
 ## File mode
 
-File mode searches for a password that verifies an encrypted archive supported by the linked libarchive build.
-
 ```bash
-cravdata file --charset abc123 --min 1 --max 8 --threads 4 --checkpoint archive.state ./archive.zip
+cravdata file --charset abc123 --min 1 --max 8 --threads 4 TARGET_FILE
 ```
 
-The archive path is positional. ZIP ZipCrypto and AES-256 have been tested. Support for other formats and encryption methods depends on the native libarchive build.
+Format dispatch is automatic:
 
-## Shared behavior
+- PDF: qpdf. Requires `qpdf` in `PATH`.
+- ZIP and supported archive formats: libarchive. ZIP ZipCrypto and AES-256 are tested; other formats and encryption methods depend on the linked libarchive build.
+- 7z: optional `py7zr` Python backend, including encrypted headers. Requires `py7zr` in the Python 3 environment used by cravdata.
+- RAR: libarchive support depends on its compiled-in reader and encryption support. Unsupported or unreadable RAR variants fail explicitly; unencrypted archives are rejected.
+- Encrypted Office compound documents: optional `msoffcrypto-tool` Python backend. Requires the package in the Python 3 environment used by cravdata.
 
-- `--min` and `--max` accept values from 1 to 10,000; the minimum cannot exceed the maximum.
-- `--threads` accepts values from 1 to 256.
-- Character sets must be non-empty and cannot contain duplicate Unicode symbols.
-- Hash, file, and PDF modes search the entire configured keyspace by default.
-- `--checkpoint` is available only in hash, file, and PDF modes. The checkpoint configuration must match the target, character set, and length range when resuming.
-- Long-option abbreviations are rejected. The `--option=value` syntax is supported.
-- Use only targets you own or are explicitly authorized to assess.
+Unknown formats and missing optional backends produce explicit errors instead of a full keyspace search that could never succeed. A supported file must be encrypted; plain files are rejected.
+
+## Checkpoints
+
+```bash
+cravdata file --charset abc123 --min 1 --max 8 --threads 4 --checkpoint file.state TARGET_FILE
+```
+
+The same command resumes from the last completed batch. Checkpoints include a version, SHA-256 checksum, target fingerprint, charset, length range, algorithm (hash mode), total keyspace, and next candidate index. A lock prevents simultaneous writers. The file fingerprint detects content changes even when the path remains unchanged. Worker count can change when resuming.
+
+Checkpoint writes occur after completed batches of 50,000 candidates. An abrupt interruption can repeat work from the active batch, but completed candidates are not skipped. Checkpoints are removed after a match or complete exhaustion.
+
+## Output and exit codes
+
+- Human-readable output is the default.
+- `--json` emits one JSON object to stdout and includes the recovered password when found.
+- `--report-json` writes a JSON summary without the recovered password.
+- `--quiet` still prints the final match/no-match line.
+- Exit code `0`: match found or benchmark completed.
+- Exit code `1`: invalid configuration, unsupported input, I/O failure, or runtime error.
+- Exit code `2`: complete keyspace searched without a match.
+
+`--iterations` is available only in benchmark mode. `--checkpoint` is available only in hash and file modes.
+
+## External validator timeout
+
+The qpdf, py7zr, and msoffcrypto-tool adapters run as child processes. Each validation process is limited to 120 seconds. If a process times out or cannot be monitored, the current search batch is aborted, an error is returned, and the last committed checkpoint is retained for a safe retry.

@@ -1,72 +1,128 @@
 # cravdata
 
-A Rust command-line tool for CPU keyspace benchmarking and offline recovery of hashes, encrypted archive passwords, and protected PDF passwords in authorized environments.
+A Rust command-line tool for deterministic CPU keyspace benchmarking and offline password verification against supported hashes and protected files in authorized environments.
 
-## Features
+## Command model
 
-- Parallel, deterministic keyspace benchmarking.
-- Offline candidate search for unsalted MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512 digests.
-- Encrypted archive password verification through `libarchive` (including tested ZIP ZipCrypto and AES-256 support).
-- Password verification for encrypted PDFs through `qpdf`.
-- Configurable character sets, minimum/maximum candidate lengths, and worker threads.
-- Full configured keyspace search by default in `hash` and `file` modes.
-- Automatic checkpoints and resume support through `--checkpoint`, saved every 50,000 completed candidates.
+Cravdata has three top-level modes:
 
-## System dependencies
+- `cravdata` runs the deterministic keyspace benchmark.
+- `cravdata hash` verifies candidate strings against a supported direct digest.
+- `cravdata file` detects a protected file format and dispatches to its internal validator. File formats do not get separate CLI subcommands.
 
-`libarchive2` builds against the native libarchive library. On Kali/Debian, install the build dependencies with:
+## Current capabilities
+
+- Parallel candidate generation and execution shared by hash and file validators.
+- Direct MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512 digest verification.
+- Salted PBKDF2-HMAC-SHA1, PBKDF2-HMAC-SHA256, and PBKDF2-HMAC-SHA512 verification with explicit salt and iteration parameters.
+- Encrypted ZIP and other supported archive verification through libarchive, subject to the native library's enabled formats and encryption methods. ZIP ZipCrypto and ZIP AES-256 are fixture-tested. Recognized archives that the installed backend cannot inspect are rejected instead of being reported as a completed no-match search.
+- Encrypted 7z verification through the optional `py7zr` Python package, including encrypted headers.
+- Encrypted PDF verification through qpdf.
+- Encrypted Microsoft Office document verification through the optional `msoffcrypto-tool` Python package. The backend supports the Office encryption variants implemented by that package; it is not a guarantee for every historical or proprietary document type.
+- Configurable character sets, candidate lengths, worker counts, progress reporting, and checkpoint/resume.
+- Versioned SHA-256-checksummed checkpoints, file-content fingerprints, atomic replacement, and an exclusive checkpoint lock.
+- Human-readable and JSON output. JSON report files deliberately omit recovered passwords.
+
+Formats without a validator are rejected with an explicit unsupported-format message. Unencrypted files are rejected rather than reported as an unsuccessful password search.
+
+## Requirements
+
+- Rust stable (the minimum supported Rust version is 1.85), with `rustfmt` and `clippy` components. With rustup, install them using `rustup component add rustfmt clippy`.
+- Native libarchive development files for `libarchive2`, including ACL, BLAKE2, and compression development libraries.
+- `qpdf` for PDF inputs.
+- Python 3, `py7zr` for encrypted 7z inputs, and `msoffcrypto-tool` for encrypted Office inputs.
+
+On Kali/Debian, install the core build and PDF dependencies:
 
 ```bash
 sudo apt update
-sudo apt install build-essential cmake clang libclang-dev libzstd-dev libacl1-dev liblz4-dev libxml2-dev libssl-dev zlib1g-dev libbz2-dev liblzma-dev
+sudo apt install build-essential cmake clang libclang-dev libarchive-dev libacl1-dev libb2-dev libzstd-dev liblz4-dev libxml2-dev libssl-dev zlib1g-dev libbz2-dev liblzma-dev qpdf ghostscript p7zip-full
 ```
 
-## Build and test
+Optional Python validators can be installed together in a virtual environment:
 
 ```bash
-cargo build --release
-cargo test
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-optional.txt
+```
+
+Keep that environment active when running cravdata so `python3` resolves to the environment containing the validators. `py7zr` handles 7z files (including encrypted headers); `msoffcrypto-tool` handles supported encrypted Office formats.
+
+## Build and quality checks
+
+```bash
+cargo build --locked --release
+cargo test --locked --all-targets
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-## Hash recovery
+GitHub Actions runs formatting, tests, release build, and Clippy on pushes and pull requests.
+
+## Examples
+
+Hash search:
 
 ```bash
-./target/release/cravdata hash \
-  --algorithm sha256 \
-  --charset abc123 \
-  --min 1 \
-  --max 8 \
-  --threads 4 \
-  --checkpoint hash.state \
-  HASH_HEXADECIMAL
+cravdata hash --algorithm sha256 --charset abc123 --min 1 --max 8 --threads 4 HASH_HEXADECIMAL
 ```
 
-Supported algorithms: `md5`, `sha1`, `sha224`, `sha256`, `sha384`, and `sha512`.
-
-## Encrypted archive recovery
+PBKDF2-SHA256:
 
 ```bash
-./target/release/cravdata file \
-  --charset abc123 \
-  --min 1 \
-  --max 8 \
-  --threads 4 \
-  --checkpoint archive.state \
-  ./archive.zip
+cravdata hash --algorithm pbkdf2-sha256 --salt 73616c74 --rounds 600000 --charset abc123 --min 1 --max 8 HASH_HEXADECIMAL
 ```
 
-The archive format is detected by libarchive. ZIP ZipCrypto and AES-256 have been tested. Other archive formats and encryption methods depend on the features enabled in the installed libarchive build. This mode targets encrypted archives. Use `pdf` mode for password-protected PDF documents; Office documents are not currently supported.
+Protected file search (one command for ZIP, 7z, PDF, supported Office documents, and archive formats enabled by the installed libarchive build):
 
-## Checkpoints
+```bash
+cravdata file --charset abc123 --min 1 --max 8 --threads 4 ./protected-file
+```
 
-Checkpoints are written atomically after each 50,000-candidate batch. To resume after an interruption, rerun the same command with the same checkpoint path. The target, character set, and length range must match the checkpoint; the worker count may change. A process interrupted during a batch may repeat part of that batch. The checkpoint is removed after a match or after the configured keyspace is exhausted.
+Resume a long-running search:
+
+```bash
+cravdata file --charset abc123 --min 1 --max 8 --threads 4 --checkpoint file.state ./protected-file
+```
+
+Machine-readable output and safe report files:
+
+```bash
+cravdata hash --algorithm sha256 --charset abc123 --min 1 --max 8 --json HASH_HEXADECIMAL
+cravdata file --charset abc123 --min 1 --max 8 --report-json report.json ./protected-file
+```
+
+`--json` writes a result object to standard output and includes the recovered password when a match is found. `--report-json` writes a summary file without the recovered password. Treat terminal output as sensitive.
+
+## CLI behavior
+
+- `--quiet` suppresses progress and detailed summaries; the final match/no-match result is still printed.
+- `--verbose` prints the effective non-secret configuration.
+- `--version` prints the package version.
+- Exit code `0` means a match or successful benchmark; `1` means an error; `2` means the configured search space was exhausted without a match.
+- Hash and file searches exhaust the configured keyspace unless a match is found.
+- Candidate lengths are limited to 1–10,000; worker counts are limited to 1–64, character sets to 4,096 symbols; keyspace arithmetic is checked against `u128`.
+
+## Checkpoint guarantees and limitations
+
+Checkpoints use a versioned format with a SHA-256 integrity checksum. Writes use a temporary file, `fsync`, and atomic rename. A lock prevents two cravdata processes from concurrently updating the same checkpoint; stale locks from terminated Linux processes are detected using their PID. File checkpoints bind to a SHA-256 fingerprint of the file contents, not merely its path. Charset, length range, target, and algorithm must match on resume. The last active batch can be repeated after abrupt termination; no candidates are skipped.
+
+Progress is committed in batches of 50,000 candidates. A crash can therefore repeat up to one batch. The checkpoint is removed after a match or complete keyspace exhaustion.
+
+## Performance notes
+
+Candidate decoding reuses per-worker buffers, and all validators share the same bounded parallel executor. Archive data is streamed through a fixed-size buffer. qpdf and the optional Office backend are separate processes invoked for each candidate; this is a known throughput limitation. The tool reports measured candidate throughput instead of claiming a fixed performance level.
+
+## Security and scope
+
+Passwords are sent to qpdf and the Office backend through standard input, never process command-line arguments. Candidate passwords are not written to checkpoints or JSON report files. The recovered password is printed only as the explicit final result (or included in `--json` output). Use this software only with hashes and files you own or are explicitly authorized to assess.
 
 ## Limitations
 
-- Keyspace cardinality is calculated with `u128`; larger keyspaces are rejected.
-- Recovery time depends on the keyspace, archive format, encryption method, and hardware. A match is not guaranteed.
-- File mode verifies encrypted archives supported by the linked libarchive build. PDF mode uses `qpdf` to verify encrypted PDF passwords. Office documents are not currently supported.
-- Hash mode supports direct, unsalted digests only. bcrypt, scrypt, Argon2, PBKDF2, and salted or parameterized password hashes are not supported.
-- Use this software only with files and hashes you own or are explicitly authorized to assess.
+- Hash mode supports direct, unsalted MD5 and SHA-family digests plus PBKDF2-HMAC-SHA1/SHA256/SHA512. bcrypt, scrypt, Argon2, PBKDF2 variants beyond these three, and other parameterized schemes are not implemented.
+- File format support depends on the validator and native libraries installed. ZIP and RAR-like archive encryption support varies by libarchive build; 7z requires the optional py7zr backend.
+- The Office backend is optional and depends on `msoffcrypto-tool` and its supported encryption schemes.
+- qpdf, 7z, and Office validators are external processes invoked per candidate; each process has a 120-second timeout. A timeout aborts the search and preserves its checkpoint. Process startup overhead can dominate small candidate validations.
+- Archive formats and encryption methods are only supported when enabled by the linked libarchive build; a recognized but unreadable archive is rejected explicitly.
+- Keyspace cardinality is limited to `u128`.
