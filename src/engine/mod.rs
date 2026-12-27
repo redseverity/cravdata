@@ -148,3 +148,5 @@ mod tests {
         assert_eq!(run_benchmark(&config), Err(EngineError::DuplicateCharsetSymbols));
     }
 }
+
+pub mod hash;

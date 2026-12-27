@@ -1,71 +1,41 @@
 # cravdata
 
-Ferramenta Rust para experimentos CPU-bound e benchmarks determinísticos de espaços combinatórios em ambiente local.
+Ferramenta Rust para benchmark de keyspace e experimentos criptográficos offline em ambientes próprios/autorizados.
 
-> Uso acadêmico em laboratórios próprios, CTFs e avaliações autorizadas.
+## Recursos
+- Benchmark paralelo e determinístico de espaço combinatório.
+- Busca offline de candidatos para hashes de laboratório.
+- Algoritmos: MD5, SHA-1, SHA-224, SHA-256, SHA-384 e SHA-512.
+- Busca hash percorre todo o keyspace configurado por padrão, sem flag de unlimited.
+- Checkpoint automático e retomada de progresso com `--checkpoint`.
 
-## Estado atual
-
-A camada CLI foi migrada de C para Rust. O núcleo atual calcula o tamanho do keyspace e executa um benchmark limitado, paralelo e determinístico. Ele **não gera nem imprime candidatos**, não verifica credenciais e não descriptografa arquivos.
-
-## Requisitos
-
-Rust stable e Cargo (edition 2024).
-
-## Build e qualidade
-
+## Build e testes
 ```bash
 cargo build --release
-cargo run --release -- --help
 cargo test
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-make build
-make test
-make clean
 ```
 
-Binário: `target/release/cravdata`.
-
-## Uso
-
+## Exemplo com retomada
 ```bash
-# Benchmark padrão: até 1 milhão de iterações
-./target/release/cravdata --charset abc123
-
-# Limitar o intervalo e aumentar paralelismo
-./target/release/cravdata --charset abc123 --min 1 --max 6 --threads 4 --iterations 5000000 --verbose
-
-# Ajuda
-./target/release/cravdata --help
+./target/release/cravdata hash --algorithm sha256 --charset abc --min 1 --max 12 --threads 4 --checkpoint cravdata.state HASH_HEXADECIMAL
 ```
 
-| Opção | Descrição | Padrão / limite |
-|---|---|---|
-| `-m, --min` | Comprimento mínimo | 1; 1–1000 |
-| `-x, --max` | Comprimento máximo | 3; 1–1000 |
-| `-t, --threads` | Workers | 1; 1–256 |
-| `-c, --charset` | Símbolos Unicode únicos | obrigatório |
-| `-n, --iterations` | Limite de iterações do benchmark | 1.000.000; maior que zero |
-| `-v, --verbose` | Exibe configuração efetiva | desativado |
-| `-h, --help` | Ajuda | — |
+O arquivo de checkpoint é atualizado a cada 50.000 candidatos concluídos. Se o processo for encerrado, execute novamente o mesmo comando com o mesmo caminho de checkpoint. A retomada é automática. É possível alterar o número de threads e o limite de iterações; algoritmo, hash-alvo, charset e comprimentos precisam permanecer iguais. Quando o limite de iterações for atingido, o checkpoint é preservado para permitir aumentar o limite ou usar `--unlimited) na próxima execução. O checkpoint é removido ao encontrar correspondência ou concluir todo o espaço de busca.
 
-O total do keyspace é calculado como:
+## Opções
+- `--algorithm`: md5, sha1, sha224, sha256, sha384, sha512.
+- `--charset`: símbolos únicos que podem compor o candidato.
+- `--min` / `--max`: tamanhos entre 1 e 10.000.
+- `--threads`: workers paralelos (1–256).
+- `--iterations`: máximo de iterações do benchmark; não limita a busca hash.
+- `--checkpoint <path>`: salva e retoma o progresso automaticamente.
 
-`N = Σ(base^k), para k = min ... max`
+## Limitações e operação
+- O espaço de busca ainda é calculado em `u128); espaços maiores são rejeitados.
+- O checkpoint é gravado após cada bloco concluído (50.000 candidatos). Uma interrupção abrupta pode fazer repetir no máximo o bloco que estava em andamento.
+- Use armazenamento local confiável. A durabilidade depende do sistema de arquivos e do dispositivo.
+- Checkpoint não evita falhas de hardware, perda do disco ou corrupção física do armazenamento.
+- Apenas hashes diretos sem salt ou parâmetros adicionais; bcrypt, scrypt, Argon2 e PBKDF2 não são suportados.
+- `file` mode ainda não está implementado.
 
-A execução do benchmark é limitada por `--iterations` e particionada em faixas contíguas entre os workers. O checksum independe da quantidade de workers para a mesma configuração e limite.
-
-## Modos reservados
-
-Os comandos `hash` e `file` continuam reconhecidos pelo parser para compatibilidade da CLI, mas sua execução não está implementada. O programa informa isso explicitamente em vez de simular uma operação.
-
-## Arquitetura
-
-- `cli`: parsing e validação de argumentos.
-- `config`: configuração e invariantes.
-- `engine`: cardinalidade e benchmark paralelo.
-- `ui`: ajuda e apresentação de resultados.
-- `tests`: testes de integração da CLI.
-
-O código proíbe `unsafe` e não depende de crates externos nesta etapa. Consulte `docs/` para arquitetura, decisões e roadmap.
+Use somente hashes de laboratório ou sistemas sob sua autorização.

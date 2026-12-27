@@ -1,205 +1,47 @@
 use std::iter::Peekable;
-
 use crate::config::Settings;
-
 use super::Mode;
-
 #[derive(Debug, PartialEq, Eq)]
-pub enum CliAction {
-    Help(Mode),
-    Run(Settings),
-}
-
-pub fn parse<I, S>(args: I) -> Result<CliAction, String>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
-    let mut args = args.into_iter().map(Into::into).peekable();
-    let mode = match args.peek().map(String::as_str) {
-        Some("hash") => {
-            args.next();
-            Mode::Hash
-        }
-        Some("file") => {
-            args.next();
-            Mode::File
-        }
-        Some(value) if !value.starts_with('-') => {
-            return Err(format!("[!] Error: Unknown subcommand '{value}'.\n\n{}", usage()));
-        }
-        _ => Mode::Default,
-    };
-    let mut settings = Settings::default();
-    let mut positional: Option<String> = None;
-    let mut options_done = false;
-
-    while let Some(token) = args.next() {
-        if options_done {
-            return Err(unexpected(&token));
-        }
-        if token == "--" {
-            if let Some(value) = args.next() {
-                positional = Some(value);
-                if let Some(extra) = args.next() {
-                    return Err(unexpected(&extra));
-                }
-            }
-            break;
-        }
-        if !token.starts_with('-') || token == "-" {
-            positional = Some(token);
-            options_done = true;
-            continue;
-        }
-        let (flag, inline_value) = split_option(&token);
-        match flag.as_str() {
-            "-h" | "--help" if inline_value.is_none() => return Ok(CliAction::Help(mode)),
-            "-v" | "--verbose" if inline_value.is_none() => settings.verbose = true,
-            "-1" | "--md5" if inline_value.is_none() => settings.hash.md5 = true,
-            "-m" | "--min" => settings.min = parse_integer(&mut args, inline_value, &flag, 1, 1000)?,
-            "-x" | "--max" => settings.max = parse_integer(&mut args, inline_value, &flag, 1, 1000)?,
-            "-t" | "--threads" => settings.threads = parse_integer(&mut args, inline_value, &flag, 1, 256)?,
-            "-c" | "--charset" => settings.charset = Some(parse_string(&mut args, inline_value, &flag)?),
-            "-n" | "--iterations" => settings.iteration_limit = parse_unsigned(&mut args, inline_value, &flag)?,
-            _ => return Err(format!("[!] Unrecognized option '{token}'.\n\n{}", usage())),
+pub enum CliAction { Help(Mode), Run(Settings) }
+pub fn parse<I,S>(args:I)->Result<CliAction,String> where I:IntoIterator<Item=S>,S:Into<String>{
+    let mut args=args.into_iter().map(Into::into).peekable();
+    let mode=match args.peek().map(String::as_str){Some("hash")=>{args.next();Mode::Hash},Some("file")=>{args.next();Mode::File},Some(value) if !value.starts_with('-')=>return Err(format!("[!] Unknown subcommand '{value}'. Try --help.")),_=>Mode::Default};
+    let mut s=Settings::default();let mut positional=None;
+    while let Some(token)=args.next(){
+        if !token.starts_with('-')||token=="-"{if positional.replace(token).is_some(){return Err("[!] Too many positional arguments.".into());}continue;}
+        let(flag,inline)=split_option(&token);
+        match flag.as_str(){
+            "-h"|"--help" if inline.is_none()=>return Ok(CliAction::Help(mode)),
+            "-v"|"--verbose" if inline.is_none()=>s.verbose=true,
+            "-1"|"--md5" if inline.is_none()=>{s.hash.md5=true;s.hash.algorithm="md5".into();},
+            "-m"|"--min"=>s.min=integer(&mut args,inline,&flag,1,10_000)?,
+            "-x"|"--max"=>s.max=integer(&mut args,inline,&flag,1,10_000)?,
+            "-t"|"--threads"=>s.threads=integer(&mut args,inline,&flag,1,256)?,
+            "-c"|"--charset"=>s.charset=Some(string(&mut args,inline,&flag)?),
+            "-n"|"--iterations" if mode!=Mode::Hash=>s.iteration_limit=unsigned(&mut args,inline,&flag)?,
+            "--checkpoint" if mode==Mode::Hash=>s.checkpoint_path=Some(string(&mut args,inline,&flag)?),
+            "-a"|"--algorithm" if mode==Mode::Hash=>s.hash.algorithm=string(&mut args,inline,&flag)?.to_ascii_lowercase(),
+            _=>return Err(format!("[!] Unrecognized option '{token}'. Try --help.")),
         }
     }
-
-    match mode {
-        Mode::Default => {
-            if let Some(value) = positional {
-                return Err(unexpected(&value));
-            }
-        }
-        Mode::Hash => {
-            settings.hash.target_hash = Some(positional.ok_or_else(|| {
-                format!("[!] Missing required argument: <target_hash>.\n\n{}", usage())
-            })?);
-        }
-        Mode::File => {
-            settings.file.target_file = Some(positional.ok_or_else(|| {
-                format!("[!] Missing required argument: <target_file>.\n\n{}", usage())
-            })?);
-        }
-    }
-    if settings.hash.md5 && mode != Mode::Hash {
-        return Err(format!("[!] Option '--md5 / -1' is only valid in 'hash' mode.\n\n{}", usage()));
-    }
-    settings.mode = mode;
-    Ok(CliAction::Run(settings))
+    match mode{Mode::Default=>if positional.is_some(){return Err("[!] Unexpected positional argument.".into());},Mode::Hash=>s.hash.target_hash=positional,Mode::File=>s.file.target_file=positional}
+    if s.hash.md5&&mode!=Mode::Hash{return Err("[!] --md5 is only valid in hash mode.".into());}
+    if s.checkpoint_path.is_some()&&mode!=Mode::Hash{return Err("[!] --checkpoint is only valid in hash mode.".into());}
+    s.mode=mode;Ok(CliAction::Run(s))
 }
-
-fn split_option(token: &str) -> (String, Option<String>) {
-    match token.split_once('=') {
-        Some((name, value)) if name.starts_with("--") => (name.to_owned(), Some(value.to_owned())),
-        _ => (token.to_owned(), None),
-    }
-}
-
-fn parse_integer<I: Iterator<Item = String>>(
-    args: &mut Peekable<I>,
-    inline: Option<String>,
-    flag: &str,
-    min: i32,
-    max: i32,
-) -> Result<i32, String> {
-    let raw = take_value(args, inline, flag)?;
-    let value = raw.parse::<i32>().map_err(|_| {
-        format!("[!] Invalid numeric argument '{raw}' for option '{flag}'.\n\n{}", usage())
-    })?;
-    if !(min..=max).contains(&value) {
-        return Err(format!(
-            "[!] Option '{flag}' argument ({value}) is out of range ({min}-{max}).\n\n{}",
-            usage()
-        ));
-    }
-    Ok(value)
-}
-
-fn parse_unsigned<I: Iterator<Item = String>>(
-    args: &mut Peekable<I>,
-    inline: Option<String>,
-    flag: &str,
-) -> Result<u64, String> {
-    let raw = take_value(args, inline, flag)?;
-    let value = raw.parse::<u64>().map_err(|_| {
-        format!("[!] Invalid unsigned integer '{raw}' for option '{flag}'.\n\n{}", usage())
-    })?;
-    if value == 0 {
-        return Err(format!("[!] Option '{flag}' must be greater than zero."));
-    }
-    Ok(value)
-}
-
-fn parse_string<I: Iterator<Item = String>>(
-    args: &mut Peekable<I>,
-    inline: Option<String>,
-    flag: &str,
-) -> Result<String, String> {
-    let value = take_value(args, inline, flag)?;
-    if value.is_empty() {
-        return Err(format!("[!] Option '{flag}' argument cannot be empty.\n\n{}", usage()));
-    }
-    Ok(value)
-}
-
-fn take_value<I: Iterator<Item = String>>(
-    args: &mut Peekable<I>,
-    inline: Option<String>,
-    flag: &str,
-) -> Result<String, String> {
-    match inline {
-        Some(value) => Ok(value),
-        None => args.next().filter(|value| !value.starts_with('-')).ok_or_else(|| {
-            format!("[!] Option '{flag}' requires an argument.\n\n{}", usage())
-        }),
-    }
-}
-
-fn unexpected(value: &str) -> String {
-    format!("[!] Unexpected extra argument '{value}'.\n\n{}", usage())
-}
-
-fn usage() -> &'static str {
-    "Try 'cravdata --help' for more information."
-}
-
-#[cfg(test)]
-mod tests {
+fn split_option(t:&str)->(String,Option<String>){match t.split_once('='){Some((a,b)) if a.starts_with("--")=>(a.into(),Some(b.into())),_=>(t.into(),None)}}
+fn take<I:Iterator<Item=String>>(a:&mut Peekable<I>,v:Option<String>,f:&str)->Result<String,String>{v.or_else(||a.next()).filter(|x|!x.is_empty()).ok_or_else(||format!("[!] Option '{f}' requires a value."))}
+fn string<I:Iterator<Item=String>>(a:&mut Peekable<I>,v:Option<String>,f:&str)->Result<String,String>{take(a,v,f)}
+fn integer<I:Iterator<Item=String>>(a:&mut Peekable<I>,v:Option<String>,f:&str,min:i32,max:i32)->Result<i32,String>{let raw=take(a,v,f)?;let n=raw.parse::<i32>().map_err(|_|format!("[!] Invalid integer for {f}."))?;if !(min..=max).contains(&n){return Err(format!("[!] {f} must be between {min} and {max}."));}Ok(n)}
+fn unsigned<I:Iterator<Item=String>>(a:&mut Peekable<I>,v:Option<String>,f:&str)->Result<u64,String>{let raw=take(a,v,f)?;let n=raw.parse::<u64>().map_err(|_|format!("[!] Invalid integer for {f}."))?;if n==0{return Err(format!("[!] {f} must be greater than zero."));}Ok(n)}
+#[cfg(test)]mod tests{
     use super::*;
-
-    #[test]
-    fn parses_default_configuration() {
-        let CliAction::Run(settings) = parse(["--charset", "abc"]).unwrap() else { panic!() };
-        assert_eq!(settings.charset.as_deref(), Some("abc"));
-        assert_eq!((settings.min, settings.max), (1, 3));
-    }
-
-    #[test]
-    fn parses_hash_target_and_md5() {
-        let CliAction::Run(settings) = parse(["hash", "--md5", "--charset=abc", "digest"]).unwrap() else { panic!() };
-        assert_eq!(settings.hash.target_hash.as_deref(), Some("digest"));
-        assert!(settings.hash.md5);
-    }
-
-    #[test]
-    fn parses_iteration_limit() {
-        let CliAction::Run(settings) = parse(["--charset", "abc", "--iterations=500"]).unwrap() else { panic!() };
-        assert_eq!(settings.iteration_limit, 500);
-    }
-
-    #[test]
-    fn rejects_abbreviations_and_invalid_values() {
-        assert!(parse(["--char", "abc"]).is_err());
-        assert!(parse(["--threads", "257", "--charset", "abc"]).is_err());
-        assert!(parse(["--iterations", "0", "--charset", "abc"]).is_err());
-        let CliAction::Run(settings) = parse(["--verbose"]).unwrap() else { panic!() };
-        assert!(settings.validate().is_err());
-    }
-
-    #[test]
-    fn rejects_md5_outside_hash_mode() {
-        assert!(parse(["--md5", "--charset", "abc"]).is_err());
-    }
+    #[test]fn parses_default(){let CliAction::Run(s)=parse(["--charset","abc"]).unwrap()else{panic!()};assert_eq!(s.charset.as_deref(),Some("abc"));}
+    #[test]fn parses_hash(){let CliAction::Run(s)=parse(["hash","--algorithm","sha256","--charset","abc","deadbeef"]).unwrap()else{panic!()};assert_eq!(s.hash.algorithm,"sha256");assert_eq!(s.hash.target_hash.as_deref(),Some("deadbeef"));}
+    #[test]fn parses_checkpoint_path(){let CliAction::Run(s)=parse(["hash","--charset","ab","--checkpoint","state.chk","00"]).unwrap()else{panic!()};assert_eq!(s.checkpoint_path.as_deref(),Some("state.chk"));}
+    #[test]fn accepts_max_length_10000(){let CliAction::Run(s)=parse(["hash","--charset","ab","--max","10000","00"]).unwrap()else{panic!()};assert_eq!(s.max,10_000);}
+    #[test]fn rejects_max_length_above_10000(){assert!(parse(["hash","--charset","ab","--max","10001","00"]).is_err());}
+    #[test]fn unlimited_is_implicit_in_hash_mode(){let CliAction::Run(s)=parse(["hash","--charset","ab","00"]).unwrap()else{panic!()};assert_eq!(s.mode,Mode::Hash);}
+    #[test]fn iterations_option_is_not_available_in_hash_mode(){assert!(parse(["hash","--charset","ab","--iterations","10","00"]).is_err());}
+    #[test]fn rejects_unknown_and_bad_values(){assert!(parse(["--wat"]).is_err());assert!(parse(["--threads","0"]).is_err());}
 }

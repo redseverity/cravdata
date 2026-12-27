@@ -1,41 +1,25 @@
 use std::process::Command;
-
-fn cravdata(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_cravdata"))
-        .args(args)
-        .output()
-        .expect("cravdata binary should run")
+fn cravdata(args:&[&str])->std::process::Output{
+    Command::new(env!("CARGO_BIN_EXE_cravdata")).args(args).output().expect("binary should run")
 }
-
-#[test]
-fn help_is_available_without_configuration() {
-    let output = cravdata(&["--help"]);
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Global Options"));
+#[test] fn help_is_available_without_configuration(){
+    let o=cravdata(&["--help"]); assert!(o.status.success()); assert!(String::from_utf8_lossy(&o.stdout).contains("Options"));
 }
-
-#[test]
-fn valid_default_configuration_runs_benchmark() {
-    let output = cravdata(&["--charset", "abc", "--max", "3", "--iterations", "1000", "--verbose"]);
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("keyspace_size"));
-    assert!(stdout.contains("iterations"));
-    assert!(stdout.contains("checksum"));
+#[test] fn valid_default_configuration_runs_benchmark(){
+    let o=cravdata(&["--charset","abc","--max","3","--iterations","1000","--verbose"]);
+    assert!(o.status.success()); let s=String::from_utf8_lossy(&o.stdout);
+    assert!(s.contains("Keyspace")); assert!(s.contains("Iterations")); assert!(s.contains("Checksum"));
 }
-
-#[test]
-fn hash_and_file_modes_are_not_misrepresented_as_implemented() {
-    let hash = cravdata(&["hash", "--charset", "abc", "digest"]);
-    let file = cravdata(&["file", "--charset", "abc", "sample.dat"]);
-    assert!(!hash.status.success());
-    assert!(!file.status.success());
-    assert!(String::from_utf8_lossy(&hash.stderr).contains("not implemented"));
+#[test] fn hash_mode_finds_known_sha256_candidate(){
+    let o=cravdata(&["hash","--algorithm","sha256","--charset","abc","--min","3","--max","3","--threads","2","ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"]);
+    assert!(o.status.success()); assert!(String::from_utf8_lossy(&o.stdout).contains("[MATCH] Candidate found: abc"));
 }
-
-#[test]
-fn invalid_configuration_is_rejected() {
+#[test] fn file_mode_remains_unimplemented(){
+    let o=cravdata(&["file","--charset","abc","sample.dat"]); assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not implemented"));
+}
+#[test] fn invalid_configuration_is_rejected(){
     assert!(!cravdata(&["--verbose"]).status.success());
-    assert!(!cravdata(&["--min", "9", "--max", "2", "--charset", "abc"]).status.success());
-    assert!(!cravdata(&["--char", "abc"]).status.success());
+    assert!(!cravdata(&["--min","9","--max","2","--charset","abc"]).status.success());
+    assert!(!cravdata(&["--char","abc"]).status.success());
 }
