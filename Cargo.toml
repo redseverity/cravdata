@@ -1,0 +1,35 @@
+[package]
+name = "cravdata"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+description = "CPU-bound offline research toolkit for controlled cryptographic experiments"
+license = "MIT"
+readme = "README.md"
+
+[[bin]]
+name = "cravdata"
+path = "src/main.rs"
+
+[dependencies]
+digest = "0.10"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.dev]
+debug = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
