@@ -219,6 +219,53 @@ fn encrypted_zip_variants_are_supported_by_file_mode() {
 }
 
 #[test]
+fn encrypted_rar_fixtures_are_supported_when_unrar_has_rar5_support() {
+    let fixtures = [
+        include_bytes!("fixtures/rar/encrypted-rar5-data.rar").as_slice(),
+        include_bytes!("fixtures/rar/encrypted-rar5-headers.rar").as_slice(),
+    ];
+    if Command::new("unrar").output().is_err() {
+        return;
+    }
+    let directory = std::env::temp_dir().join(format!("cravdata-rar-test-{}", std::process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    for (index, fixture) in fixtures.iter().enumerate() {
+        let archive = directory.join(format!("fixture-{index}.rar"));
+        fs::write(&archive, fixture).unwrap();
+        let capability = Command::new("unrar")
+            .args(["t", "-idq", "-p-"])
+            .arg(&archive)
+            .output()
+            .unwrap();
+        if capability.status.code() != Some(11) {
+            let _ = fs::remove_dir_all(directory);
+            return;
+        }
+        let archive_path = archive.to_string_lossy().into_owned();
+        let output = cravdata(&[
+            "file",
+            "--charset",
+            "ab23",
+            "--min",
+            "4",
+            "--max",
+            "4",
+            "--threads",
+            "1",
+            "--quiet",
+            &archive_path,
+        ]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("ab23"));
+    }
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
 fn encrypted_pdf_is_supported_by_file_mode() {
     if Command::new("qpdf").arg("--version").output().is_err()
         || Command::new("gs").arg("--version").output().is_err()
@@ -302,6 +349,57 @@ fn encrypted_pdf_is_supported_by_file_mode() {
 }
 
 #[test]
+fn encoded_bcrypt_scrypt_and_argon2_hashes_are_supported_by_cli() {
+    use password_hash::{PasswordHasher, SaltString};
+    let salt = SaltString::from_b64("c2FsdHNhbHQ").unwrap();
+    let bcrypt_hash = bcrypt::hash("aaa", 4).unwrap();
+    let scrypt_hash = scrypt::Scrypt
+        .hash_password_customized(
+            b"aaa",
+            None,
+            None,
+            scrypt::Params::new(10, 1, 1, 32).unwrap(),
+            &salt,
+        )
+        .unwrap()
+        .to_string();
+    let argon2 = argon2::Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        argon2::Params::new(8, 1, 1, None).unwrap(),
+    );
+    let argon2_hash = argon2.hash_password(b"aaa", &salt).unwrap().to_string();
+    for (algorithm, target) in [
+        ("bcrypt", bcrypt_hash),
+        ("scrypt", scrypt_hash),
+        ("argon2", argon2_hash),
+    ] {
+        let output = cravdata(&[
+            "hash",
+            "--algorithm",
+            algorithm,
+            "--charset",
+            "a",
+            "--min",
+            "3",
+            "--max",
+            "3",
+            "--quiet",
+            &target,
+        ]);
+        assert!(
+            output.status.success(),
+            "{algorithm}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("aaa"),
+            "{algorithm}"
+        );
+    }
+}
+
+#[test]
 fn pbkdf2_sha256_hash_mode_uses_explicit_salt_and_rounds() {
     let output = cravdata(&[
         "hash",
@@ -332,13 +430,6 @@ fn pbkdf2_sha256_hash_mode_uses_explicit_salt_and_rounds() {
 fn encrypted_7z_header_uses_the_same_file_command() {
     if !Command::new("7z")
         .arg("i")
-        .output()
-        .is_ok_and(|output| output.status.success())
-    {
-        return;
-    }
-    if !Command::new("python3")
-        .args(["-c", "import py7zr"])
         .output()
         .is_ok_and(|output| output.status.success())
     {

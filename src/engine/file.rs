@@ -1,8 +1,10 @@
 use libarchive2::ReadArchive;
+use qpdf::{QPdf, QPdfErrorCode};
+use std::cell::RefCell;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +14,7 @@ use super::{candidate::CandidateSpace, checkpoint, executor::execute_batch, prog
 pub enum FileFormat {
     Pdf,
     Archive,
+    Rar,
     SevenZip,
     Office,
 }
@@ -20,6 +23,7 @@ impl FileFormat {
         match self {
             Self::Pdf => "PDF",
             Self::Archive => "archive",
+            Self::Rar => "RAR archive",
             Self::SevenZip => "7z archive",
             Self::Office => "Office document",
         }
@@ -200,43 +204,30 @@ fn detect_format(path: &Path) -> Result<FileFormat, FileSearchError> {
     let mut signature = [0_u8; 8];
     let count = file.read(&mut signature).map_err(FileSearchError::Io)?;
     if count >= 5 && &signature[..5] == b"%PDF-" {
-        ensure_tool(
-            "qpdf",
-            &["--version"],
-            "qpdf is required for encrypted PDF files; install qpdf and ensure it is in PATH",
-        )?;
-        let mut child = Command::new("qpdf")
-            .arg("--password-file=-")
-            .arg("--show-encryption")
-            .arg(path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(FileSearchError::Io)?;
-        if let Some(mut input) = child.stdin.take() {
-            if let Err(error) = input.write_all(b"\n") {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(FileSearchError::Io(error));
+        match QPdf::read(path) {
+            Ok(document) if document.is_encrypted() => return Ok(FileFormat::Pdf),
+            Ok(_) => {
+                return Err(FileSearchError::Invalid(
+                    "PDF is not encrypted; no password recovery is necessary".into(),
+                ));
+            }
+            Err(error) if error.error_code() == QPdfErrorCode::InvalidPassword => {
+                return Ok(FileFormat::Pdf);
+            }
+            Err(error) => {
+                return Err(FileSearchError::Invalid(format!(
+                    "qpdf could not read the PDF; the file may be damaged or unsupported: {error}"
+                )));
             }
         }
-        let output = wait_with_timeout(child, "qpdf").map_err(FileSearchError::Invalid)?;
-        let report = String::from_utf8_lossy(&output.stdout);
-        if !output.status.success() {
-            return Err(FileSearchError::Invalid(
-                "qpdf could not read the PDF; the file may be damaged or unsupported".into(),
-            ));
-        }
-        if report.contains("File is not encrypted") {
-            return Err(FileSearchError::Invalid(
-                "PDF is not encrypted; no password recovery is necessary".into(),
-            ));
-        }
-        return Ok(FileFormat::Pdf);
     }
     if count >= 6 && &signature[..6] == b"7z\xBC\xAF'\x1C" {
         return detect_7z(path);
+    }
+    if count >= 7
+        && (&signature[..7] == b"Rar!\x1A\x07\x00" || &signature[..7] == b"Rar!\x1A\x07\x01")
+    {
+        return detect_rar(path);
     }
     if count == 8 && signature == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
         ensure_office_backend(path)?;
@@ -314,30 +305,86 @@ fn is_known_archive_signature(path: &Path) -> Result<bool, FileSearchError> {
         || bytes.get(257..262).is_some_and(|magic| magic == b"ustar"))
 }
 
-fn detect_7z(path: &Path) -> Result<FileFormat, FileSearchError> {
-    let available = Command::new("python3")
-        .arg("-c")
-        .arg("import py7zr")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if !matches!(available, Ok(status) if status.success()) {
-        return Err(FileSearchError::Invalid("7z files require Python 3 and the optional py7zr package (install with: python3 -m pip install py7zr)".into()));
-    }
-    let script = "import sys,py7zr\ntry:\n with py7zr.SevenZipFile(sys.argv[1], mode='r') as archive:\n  sys.exit(0 if archive.needs_password() else 3)\nexcept py7zr.exceptions.PasswordRequired:\n sys.exit(0)\nexcept Exception:\n sys.exit(4)\n";
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(script)
+fn detect_rar(path: &Path) -> Result<FileFormat, FileSearchError> {
+    ensure_tool(
+        "unrar",
+        &[],
+        "RAR validation requires the unrar command-line backend in PATH",
+    )?;
+    let output = Command::new("unrar")
+        .args(["t", "-idq", "-p-"])
         .arg(path)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
-    match output {
-        Ok(status) if status.success() => Ok(FileFormat::SevenZip),
-        Ok(status) if status.code() == Some(3) => Err(FileSearchError::Invalid("7z archive is not encrypted; no password recovery is necessary".into())),
-        Ok(_) => Err(FileSearchError::Invalid("7z validation requires the optional Python package py7zr and a readable encrypted 7z archive".into())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(FileSearchError::Invalid("7z validation requires Python 3 and the optional package py7zr (install with: python3 -m pip install py7zr)".into())),
-        Err(error) => Err(FileSearchError::Invalid(format!("could not inspect 7z archive: {error}"))),
+        .status()
+        .map_err(FileSearchError::Io)?;
+    match output.code() {
+        Some(11) => Ok(FileFormat::Rar),
+        Some(0) => Err(FileSearchError::Invalid(
+            "RAR archive is not encrypted; no password recovery is necessary".into(),
+        )),
+        _ => Err(FileSearchError::Invalid(
+            "unrar could not inspect this RAR archive or its encryption method is unsupported"
+                .into(),
+        )),
+    }
+}
+
+fn verify_rar(path: &Path, password: &str) -> Result<bool, String> {
+    let mut child = Command::new("unrar")
+        .args(["t", "-idq", "-p"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            format!("could not start unrar while validating a RAR password: {error}")
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(error) = stdin
+            .write_all(password.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "could not send password to unrar through stdin: {error}"
+            ));
+        }
+    }
+    let output = wait_with_timeout(child, "unrar validator")?;
+    Ok(output.status.success())
+}
+
+fn detect_7z(path: &Path) -> Result<FileFormat, FileSearchError> {
+    use sevenz_rust::{Password, SevenZReader};
+
+    let mut archive = match SevenZReader::open(path, Password::empty()) {
+        Ok(archive) => archive,
+        Err(sevenz_rust::Error::PasswordRequired | sevenz_rust::Error::MaybeBadPassword(_)) => {
+            return Ok(FileFormat::SevenZip);
+        }
+        Err(error) => {
+            return Err(FileSearchError::Invalid(format!(
+                "could not inspect 7z archive with the native validator: {error}"
+            )));
+        }
+    };
+    match archive.for_each_entries(|_, reader| {
+        std::io::copy(reader, &mut std::io::sink())
+            .map_err(|error| sevenz_rust::Error::other(error.to_string()))?;
+        Ok(true)
+    }) {
+        Ok(()) => Err(FileSearchError::Invalid(
+            "7z archive is not encrypted; no password recovery is necessary".into(),
+        )),
+        Err(sevenz_rust::Error::PasswordRequired | sevenz_rust::Error::MaybeBadPassword(_)) => {
+            Ok(FileFormat::SevenZip)
+        }
+        Err(error) => Err(FileSearchError::Invalid(format!(
+            "could not validate 7z encryption metadata: {error}"
+        ))),
     }
 }
 
@@ -386,47 +433,24 @@ fn verify(path: &Path, format: FileFormat, password: &str) -> Result<bool, Strin
     match format {
         FileFormat::Pdf => verify_pdf(path, password),
         FileFormat::Archive => Ok(verify_archive(path, password)),
+        FileFormat::Rar => verify_rar(path, password),
         FileFormat::SevenZip => verify_7z(path, password),
         FileFormat::Office => verify_office(path, password),
     }
 }
 
 fn verify_pdf(path: &Path, password: &str) -> Result<bool, String> {
-    let mut child = Command::new("qpdf")
-        .arg("--password-file=-")
-        .arg("--show-encryption")
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| {
-            format!("could not start qpdf while validating a PDF password: {error}")
-        })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(error) = stdin
-            .write_all(password.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "could not send password to qpdf through stdin: {error}"
-            ));
+    match QPdf::read_encrypted(path, password) {
+        Ok(document) => {
+            if document.is_encrypted() {
+                Ok(true)
+            } else {
+                Err("qpdf loaded a PDF that is unexpectedly unencrypted".into())
+            }
         }
+        Err(error) if error.error_code() == QPdfErrorCode::InvalidPassword => Ok(false),
+        Err(error) => Err(format!("qpdf failed while validating the PDF: {error}")),
     }
-    let output = wait_with_timeout(child, "qpdf")?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    if text.contains("Incorrect password supplied") {
-        return Ok(false);
-    }
-    if !output.status.success() {
-        return Err(format!(
-            "qpdf failed while validating the PDF (exit status {})",
-            output.status
-        ));
-    }
-    Ok(!text.contains("File is not encrypted"))
 }
 
 fn verify_archive(path: &Path, password: &str) -> bool {
@@ -457,57 +481,135 @@ fn verify_archive(path: &Path, password: &str) -> bool {
 }
 
 fn verify_7z(path: &Path, password: &str) -> Result<bool, String> {
-    const SCRIPT: &str = "import sys,py7zr\npassword=sys.stdin.readline().rstrip('\\n')\nwith py7zr.SevenZipFile(sys.argv[1], mode='r', password=password) as archive:\n result=archive.test()\n if result is False: sys.exit(2)\n";
-    let mut child = Command::new("python3")
-        .arg("-c")
-        .arg(SCRIPT)
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("could not start the 7z password validator: {error}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(error) = stdin
-            .write_all(password.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-        {
-            let _ = child.kill();
-            let _ = child.wait();
+    use sevenz_rust::{Password, SevenZReader};
+
+    let mut archive = match SevenZReader::open(path, Password::from(password)) {
+        Ok(archive) => archive,
+        Err(sevenz_rust::Error::PasswordRequired | sevenz_rust::Error::MaybeBadPassword(_)) => {
+            return Ok(false);
+        }
+        Err(error) => {
             return Err(format!(
-                "could not send password to the 7z validator through stdin: {error}"
+                "could not open 7z archive for password validation: {error}"
             ));
         }
+    };
+    match archive.for_each_entries(|_, reader| {
+        std::io::copy(reader, &mut std::io::sink())
+            .map_err(|error| sevenz_rust::Error::other(error.to_string()))?;
+        Ok(true)
+    }) {
+        Ok(()) => Ok(true),
+        Err(sevenz_rust::Error::PasswordRequired | sevenz_rust::Error::MaybeBadPassword(_)) => {
+            Ok(false)
+        }
+        Err(error) => Err(format!("7z validation failed: {error}")),
     }
-    let output = wait_with_timeout(child, "7z validator")?;
-    Ok(output.status.success())
+}
+
+struct OfficeValidatorWorker {
+    path: PathBuf,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl OfficeValidatorWorker {
+    fn spawn(path: &Path) -> Result<Self, String> {
+        const SCRIPT: &str = r#"import sys,tempfile,msoffcrypto,signal
+path=sys.argv[1]
+def timeout_handler(signum, frame):
+ print('E', flush=True)
+ sys.exit(124)
+signal.signal(signal.SIGALRM, timeout_handler)
+for line in sys.stdin:
+ password=line.rstrip('\n')
+ signal.alarm(120)
+ try:
+  with open(path,'rb') as source:
+   document=msoffcrypto.OfficeFile(source)
+   document.load_key(password=password)
+   with tempfile.TemporaryFile() as output: document.decrypt(output)
+  result='1'
+ except Exception:
+  result='0'
+ finally:
+  signal.alarm(0)
+ print(result, flush=True)
+"#;
+        let mut child = Command::new("python3")
+            .arg("-u")
+            .arg("-c")
+            .arg(SCRIPT)
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("could not start the persistent Office validator: {error}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Office validator stdin was not available".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Office validator stdout was not available".to_owned())?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    fn verify(&mut self, password: &str) -> Result<bool, String> {
+        self.stdin
+            .write_all(password.as_bytes())
+            .and_then(|()| self.stdin.write_all(b"\n"))
+            .and_then(|()| self.stdin.flush())
+            .map_err(|error| format!("could not send password to the Office worker: {error}"))?;
+        let mut response = String::new();
+        let count = self
+            .stdout
+            .read_line(&mut response)
+            .map_err(|error| format!("could not read Office worker response: {error}"))?;
+        if count == 0 {
+            let status = self.child.try_wait().ok().flatten();
+            return Err(format!(
+                "Office validator exited before returning a result (status: {status:?}); the 120-second per-candidate timeout may have expired"
+            ));
+        }
+        match response.trim() {
+            "1" => Ok(true),
+            "0" => Ok(false),
+            "E" => Err("Office validator exceeded the 120-second per-candidate timeout".into()),
+            _ => Err("Office validator returned an invalid response".into()),
+        }
+    }
+}
+
+impl Drop for OfficeValidatorWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+thread_local! {
+    static OFFICE_VALIDATOR: RefCell<Option<OfficeValidatorWorker>> = const { RefCell::new(None) };
 }
 
 fn verify_office(path: &Path, password: &str) -> Result<bool, String> {
-    const SCRIPT: &str = "import sys,tempfile,msoffcrypto\nf=open(sys.argv[1],'rb')\ndoc=msoffcrypto.OfficeFile(f)\ndoc.load_key(password=sys.stdin.readline().rstrip('\\n'))\nwith tempfile.TemporaryFile() as out: doc.decrypt(out)\n";
-    let mut child = Command::new("python3")
-        .arg("-c")
-        .arg(SCRIPT)
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("could not start the Office password validator: {error}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(error) = stdin
-            .write_all(password.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "could not send password to the Office validator through stdin: {error}"
-            ));
+    OFFICE_VALIDATOR.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_none_or(|worker| worker.path != path) {
+            *slot = Some(OfficeValidatorWorker::spawn(path)?);
         }
-    }
-    let output = wait_with_timeout(child, "Office validator")?;
-    Ok(output.status.success())
+        slot.as_mut()
+            .expect("Office worker was initialized")
+            .verify(password)
+    })
 }
 
 const VALIDATOR_TIMEOUT: Duration = Duration::from_secs(120);

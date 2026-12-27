@@ -1,4 +1,5 @@
 use digest::Digest;
+use password_hash::{PasswordHash, PasswordVerifier};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -52,11 +53,35 @@ impl std::error::Error for HashSearchError {}
 pub fn search(config: &HashSearchConfig) -> Result<HashSearchReport, HashSearchError> {
     let space = CandidateSpace::new(&config.charset, config.min_len, config.max_len)
         .map_err(|error| HashSearchError::Candidate(error.to_string()))?;
-    let target = decode_hex(&config.target).ok_or_else(|| {
-        HashSearchError::Invalid("target digest must be valid hexadecimal".into())
-    })?;
-    let expected_length = digest_length(&config.algorithm)
-        .ok_or_else(|| HashSearchError::Invalid("unsupported hash algorithm".into()))?;
+    let encoded = matches!(config.algorithm.as_str(), "bcrypt" | "scrypt" | "argon2");
+    let target = if encoded {
+        Vec::new()
+    } else {
+        decode_hex(&config.target).ok_or_else(|| {
+            HashSearchError::Invalid("target digest must be valid hexadecimal".into())
+        })?
+    };
+    let expected_length = digest_length(&config.algorithm);
+    let parsed_password_hash = if matches!(config.algorithm.as_str(), "scrypt" | "argon2") {
+        let parsed = PasswordHash::new(&config.target).map_err(|error| {
+            HashSearchError::Invalid(format!("invalid encoded password hash: {error}"))
+        })?;
+        validate_phc_cost(&config.algorithm, &parsed, config.threads)?;
+        Some(parsed)
+    } else {
+        None
+    };
+    if config.algorithm == "bcrypt" {
+        validate_bcrypt_cost(&config.target)?;
+    }
+    if let Some(length) = expected_length {
+        if target.len() != length {
+            return Err(HashSearchError::Invalid(format!(
+                "{} requires a {}-byte hexadecimal digest",
+                config.algorithm, length
+            )));
+        }
+    }
     let is_pbkdf2 = matches!(
         config.algorithm.as_str(),
         "pbkdf2-sha1" | "pbkdf2-sha256" | "pbkdf2-sha512"
@@ -83,12 +108,6 @@ pub fn search(config: &HashSearchConfig) -> Result<HashSearchReport, HashSearchE
         return Err(HashSearchError::Invalid(
             "salt and rounds are only valid with PBKDF2 algorithms".into(),
         ));
-    }
-    if target.len() != expected_length {
-        return Err(HashSearchError::Invalid(format!(
-            "{} requires a {}-byte hexadecimal digest",
-            config.algorithm, expected_length
-        )));
     }
     let checkpoint_path = config.checkpoint_path.as_deref().map(PathBuf::from);
     let fingerprint = checkpoint_fingerprint(config);
@@ -119,10 +138,12 @@ pub fn search(config: &HashSearchConfig) -> Result<HashSearchReport, HashSearchE
             .saturating_add(crate::limits::CHECKPOINT_BATCH_SIZE)
             .min(space.size());
         let batch = execute_batch(&space, next, end, workers, &|candidate| {
-            Ok(digest_matches(
+            Ok(verify_candidate(
                 &config.algorithm,
                 candidate.as_bytes(),
                 &target,
+                &config.target,
+                parsed_password_hash.as_ref(),
                 config.salt.as_deref(),
                 config.rounds,
             ))
@@ -159,6 +180,58 @@ pub fn search(config: &HashSearchConfig) -> Result<HashSearchReport, HashSearchE
     })
 }
 
+fn validate_bcrypt_cost(encoded: &str) -> Result<(), HashSearchError> {
+    let cost = encoded
+        .split('$')
+        .nth(2)
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or_else(|| HashSearchError::Invalid("invalid bcrypt cost field".into()))?;
+    if !(4..=16).contains(&cost) {
+        return Err(HashSearchError::Invalid(
+            "bcrypt cost must be between 4 and 16 to keep per-candidate resource use bounded"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_phc_cost(
+    algorithm: &str,
+    hash: &PasswordHash<'_>,
+    threads: usize,
+) -> Result<(), HashSearchError> {
+    let params = &hash.params;
+    let (within_limits, memory_per_worker_kib) = if algorithm == "argon2" {
+        let memory = params.get_decimal("m").unwrap_or(0);
+        let iterations = params.get_decimal("t").unwrap_or(0);
+        let lanes = params.get_decimal("p").unwrap_or(0);
+        (
+            (8..=65_536).contains(&memory)
+                && (1..=10).contains(&iterations)
+                && (1..=8).contains(&lanes),
+            u64::from(memory),
+        )
+    } else {
+        let log_n = params.get_decimal("ln").unwrap_or(0);
+        let r = params.get_decimal("r").unwrap_or(0);
+        let p = params.get_decimal("p").unwrap_or(0);
+        (
+            (1..=16).contains(&log_n) && (1..=8).contains(&r) && (1..=4).contains(&p),
+            if (1..=16).contains(&log_n) {
+                (1_u64 << log_n) * u64::from(r) / 8
+            } else {
+                u64::MAX
+            },
+        )
+    };
+    if !within_limits || memory_per_worker_kib.saturating_mul(threads as u64) > 262_144 {
+        return Err(HashSearchError::Invalid(format!(
+            "{algorithm} parameters exceed cravdata resource limits (Argon2: m=8..65536 KiB, t=1..10, p=1..8; scrypt: ln=1..16, r=1..8, p=1..4; aggregate memory across workers: 256 MiB maximum)"
+        )));
+    }
+    Ok(())
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -187,14 +260,25 @@ fn digest_length(algorithm: &str) -> Option<usize> {
         _ => return None,
     })
 }
-fn digest_matches(
+fn verify_candidate(
     algorithm: &str,
     data: &[u8],
     target: &[u8],
+    encoded_target: &str,
+    parsed: Option<&PasswordHash<'_>>,
     salt: Option<&[u8]>,
     rounds: Option<u32>,
 ) -> bool {
     match algorithm {
+        "bcrypt" => std::str::from_utf8(data)
+            .ok()
+            .is_some_and(|password| bcrypt::verify(password, encoded_target).unwrap_or(false)),
+        "scrypt" => parsed.is_some_and(|hash| scrypt::Scrypt.verify_password(data, hash).is_ok()),
+        "argon2" => parsed.is_some_and(|hash| {
+            argon2::Argon2::default()
+                .verify_password(data, hash)
+                .is_ok()
+        }),
         "md5" => md5::Md5::digest(data).as_slice() == target,
         "sha1" => sha1::Sha1::digest(data).as_slice() == target,
         "sha224" => sha2::Sha224::digest(data).as_slice() == target,
@@ -397,5 +481,63 @@ mod tests {
         let mut value = config();
         value.target = "00".repeat(32);
         assert_eq!(search(&value).unwrap().tested, 39);
+    }
+    #[test]
+    fn rejects_memory_hard_hashes_that_exceed_the_aggregate_worker_budget() {
+        let mut value = config();
+        value.algorithm = "argon2".into();
+        value.target = "$argon2id$v=19$m=65536,t=1,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA".into();
+        value.threads = 8;
+        let error = search(&value).unwrap_err().to_string();
+        assert!(error.contains("aggregate memory"));
+    }
+
+    #[test]
+    fn verifies_bcrypt_scrypt_and_argon2_encoded_hashes() {
+        use password_hash::{PasswordHasher, SaltString};
+        let bcrypt_hash = bcrypt::hash("aaa", 4).unwrap();
+        let salt = SaltString::from_b64("c2FsdHNhbHQ").unwrap();
+        let scrypt_hash = scrypt::Scrypt
+            .hash_password_customized(
+                b"aaa",
+                None,
+                None,
+                scrypt::Params::new(10, 1, 1, 32).unwrap(),
+                &salt,
+            )
+            .unwrap()
+            .to_string();
+        let argon2_params = argon2::Params::new(8, 1, 1, None).unwrap();
+        let argon2 = argon2::Argon2::new(
+            argon2::Algorithm::Argon2id,
+            argon2::Version::V0x13,
+            argon2_params,
+        );
+        let argon2_hash = argon2.hash_password(b"aaa", &salt).unwrap().to_string();
+        for (algorithm, target) in [
+            ("bcrypt", bcrypt_hash),
+            ("scrypt", scrypt_hash),
+            ("argon2", argon2_hash),
+        ] {
+            let mut value = config();
+            value.algorithm = algorithm.into();
+            value.target = target;
+            value.charset = "a".into();
+            value.min_len = 3;
+            value.max_len = 3;
+            assert_eq!(
+                search(&value).unwrap().found.as_deref(),
+                Some("aaa"),
+                "{algorithm}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_excessive_encoded_hash_costs() {
+        let mut value = config();
+        value.algorithm = "bcrypt".into();
+        value.target = "$2b$31$.....................................................".into();
+        assert!(search(&value).unwrap_err().to_string().contains("cost"));
     }
 }

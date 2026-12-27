@@ -12,12 +12,12 @@ pub fn help(mode: Mode) -> String {
     let (header, usage, mode_options) = match mode {
         Mode::Hash => (
             "Cravdata - Offline Hash Search",
-            "Usage:\n  cravdata hash --algorithm sha256 --charset abc123 --min 1 --max 8 [options] TARGET_DIGEST\n\nSupported direct digests: md5, sha1, sha224, sha256, sha384, sha512. PBKDF2-HMAC-SHA1, SHA256 and SHA512 require --salt and --rounds.\n",
-            "      --checkpoint <path>  Save and resume hash-search progress\n  -a, --algorithm <name>   Select digest or PBKDF2 algorithm\n      --salt <hex>         PBKDF2 salt (required for PBKDF2)\n      --rounds <count>     PBKDF2 iterations (1-10000000)\n",
+            "Usage:\n  cravdata hash --algorithm sha256 --charset abc123 --min 1 --max 8 [options] TARGET_DIGEST\n\nSupported direct digests: md5, sha1, sha224, sha256, sha384, sha512. PBKDF2 variants require --salt and --rounds. Encoded bcrypt, scrypt and Argon2 hashes are also supported.\n",
+            "      --checkpoint <path>  Save and resume hash-search progress\n  -a, --algorithm <name>   Select digest or password-hash algorithm\n      --salt <hex>         PBKDF2 salt (required for PBKDF2)\n      --rounds <count>     PBKDF2 iterations (1-10000000)\n",
         ),
         Mode::File => (
             "Cravdata - Offline Protected File Search",
-            "Usage:\n  cravdata file --charset abc123 --min 1 --max 8 [options] TARGET_FILE\n\nThe format is detected automatically. Supported backends: ZIP and supported archives through libarchive, 7z through optional py7zr, PDFs through qpdf, and encrypted Office documents through optional msoffcrypto-tool.\n",
+            "Usage:\n  cravdata file --charset abc123 --min 1 --max 8 [options] TARGET_FILE\n\nThe format is detected automatically. Supported backends: ZIP and supported archives through libarchive, RAR through optional unrar, 7z through native Rust AES-256, PDFs through native qpdf, and encrypted Office documents through optional msoffcrypto-tool.\n",
             "      --checkpoint <path>  Save and resume file-search progress\n",
         ),
         Mode::Default => (

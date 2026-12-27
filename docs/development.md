@@ -4,9 +4,9 @@
 
 - Rust stable with `rustfmt` and `clippy` components.
 - libarchive development headers, ACL/BLAKE2/Zstandard/LZ4/XML/SSL/compression development libraries, and clang/libclang for the bundled `libarchive2` binding.
-- qpdf and Ghostscript for PDF integration tests.
-- 7-Zip for encrypted ZIP/7z fixture generation.
-- Optional Python test dependencies from `requirements-optional.txt` for 7z and Office validators.
+- qpdf and Ghostscript for PDF integration tests; qpdf is built from the vendored qpdf-sys sources.
+- 7-Zip for encrypted ZIP/7z fixture generation, and `unrar` for RAR validation when RAR5 support is available.
+- Optional Python test dependency from `requirements-optional.txt` for the Office validator.
 - LibreOffice Calc and `python3-uno` to run the encrypted Office integration fixture (the test skips when unavailable).
 
 ## Local checks

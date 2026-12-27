@@ -8,7 +8,7 @@
 | `cravdata hash [options] TARGET_DIGEST` | Offline search against a direct digest |
 | `cravdata file [options] TARGET_FILE` | Password verification for supported protected file formats |
 
-PDF, ZIP, 7z, RAR, and Office inputs all use `file`. There are no format-specific CLI subcommands. A recognized archive that the linked libarchive backend cannot inspect is rejected as an error; it is never reported as an exhausted password search.
+PDF, ZIP, 7z, RAR, and Office inputs all use `file`. There are no format-specific CLI subcommands. A recognized ZIP/archive format that the linked libarchive backend cannot inspect is rejected as an error; it is never reported as an exhausted password search.
 
 ## Shared options
 
@@ -39,7 +39,7 @@ Supported direct algorithms: `md5`, `sha1`, `sha224`, `sha256`, `sha384`, and `s
 cravdata hash --algorithm pbkdf2-sha256 --salt 73616c74 --rounds 600000 --charset abc123 --min 1 --max 8 TARGET_DERIVED_KEY
 ```
 
-`--salt` is a non-empty hexadecimal byte string and `--rounds` must be between 1 and 10,000,000. These options are required for PBKDF2 and rejected for direct digest algorithms. bcrypt, scrypt, Argon2, and other PBKDF2 PRFs are not implemented.
+`--salt` is a non-empty hexadecimal byte string and `--rounds` must be between 1 and 10,000,000. These options are required for PBKDF2 and rejected for direct digest algorithms. bcrypt, scrypt, and Argon2 are supported using their encoded hash strings as the positional target. Use `--algorithm bcrypt`, `--algorithm scrypt`, or `--algorithm argon2`; scrypt and Argon2 accept PHC strings. For safety, encoded cost parameters are bounded (bcrypt cost 4–16; scrypt ln 1–16, r 1–8, p 1–4; Argon2 memory 8–65536 KiB, iterations 1–10, lanes 1–8; aggregate scrypt/Argon2 memory across workers is capped at 256 MiB).
 
 ## File mode
 
@@ -49,10 +49,10 @@ cravdata file --charset abc123 --min 1 --max 8 --threads 4 TARGET_FILE
 
 Format dispatch is automatic:
 
-- PDF: qpdf. Requires `qpdf` in `PATH`.
+- PDF: native qpdf C++ library through vendored Rust bindings. Password verification is in-process and does not spawn a process per candidate.
 - ZIP and supported archive formats: libarchive. ZIP ZipCrypto and AES-256 are tested; other formats and encryption methods depend on the linked libarchive build.
-- 7z: optional `py7zr` Python backend, including encrypted headers. Requires `py7zr` in the Python 3 environment used by cravdata.
-- RAR: libarchive support depends on its compiled-in reader and encryption support. Unsupported or unreadable RAR variants fail explicitly; unencrypted archives are rejected.
+- 7z: native Rust AES-256 backend, including encrypted headers. No Python validator is required.
+- RAR: the optional `unrar` command-line backend validates RAR archives, including encrypted headers when supported by the installed unrar build. The password is supplied through stdin, not process arguments. RAR fixtures cover encrypted file data and encrypted headers; integration tests skip when the installed backend lacks RAR5 support.
 - Encrypted Office compound documents: optional `msoffcrypto-tool` Python backend. Requires the package in the Python 3 environment used by cravdata.
 
 Unknown formats and missing optional backends produce explicit errors instead of a full keyspace search that could never succeed. A supported file must be encrypted; plain files are rejected.
@@ -81,4 +81,4 @@ Checkpoint writes occur after completed batches of 50,000 candidates. An abrupt 
 
 ## External validator timeout
 
-The qpdf, py7zr, and msoffcrypto-tool adapters run as child processes. Each validation process is limited to 120 seconds. If a process times out or cannot be monitored, the current search batch is aborted, an error is returned, and the last committed checkpoint is retained for a safe retry.
+RAR uses the `unrar` child process per candidate. Office uses persistent per-worker Python processes for each executor batch. PDF and 7z validation use native in-process libraries. External validation is limited to 120 seconds per candidate. If a process times out or cannot be monitored, the current search batch is aborted, an error is returned, and the last committed checkpoint is retained for a safe retry.

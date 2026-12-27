@@ -16,7 +16,7 @@ Cravdata has three top-level modes:
 - Direct MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512 digest verification.
 - Salted PBKDF2-HMAC-SHA1, PBKDF2-HMAC-SHA256, and PBKDF2-HMAC-SHA512 verification with explicit salt and iteration parameters.
 - Encrypted ZIP and other supported archive verification through libarchive, subject to the native library's enabled formats and encryption methods. ZIP ZipCrypto and ZIP AES-256 are fixture-tested. Recognized archives that the installed backend cannot inspect are rejected instead of being reported as a completed no-match search.
-- Encrypted 7z verification through the optional `py7zr` Python package, including encrypted headers.
+- Encrypted 7z verification through the native Rust AES-256 backend, including encrypted headers.
 - Encrypted PDF verification through qpdf.
 - Encrypted Microsoft Office document verification through the optional `msoffcrypto-tool` Python package. The backend supports the Office encryption variants implemented by that package; it is not a guarantee for every historical or proprietary document type.
 - Configurable character sets, candidate lengths, worker counts, progress reporting, and checkpoint/resume.
@@ -30,7 +30,7 @@ Formats without a validator are rejected with an explicit unsupported-format mes
 - Rust stable (the minimum supported Rust version is 1.85), with `rustfmt` and `clippy` components. With rustup, install them using `rustup component add rustfmt clippy`.
 - Native libarchive development files for `libarchive2`, including ACL, BLAKE2, and compression development libraries.
 - `qpdf` for PDF inputs.
-- Python 3, `py7zr` for encrypted 7z inputs, and `msoffcrypto-tool` for encrypted Office inputs.
+- Python 3 and `msoffcrypto-tool` for encrypted Office inputs; `unrar` for RAR inputs.
 
 On Kali/Debian, install the core build and PDF dependencies:
 
@@ -47,7 +47,7 @@ source .venv/bin/activate
 pip install -r requirements-optional.txt
 ```
 
-Keep that environment active when running cravdata so `python3` resolves to the environment containing the validators. `py7zr` handles 7z files (including encrypted headers); `msoffcrypto-tool` handles supported encrypted Office formats.
+Keep that environment active when running cravdata so `python3` resolves to the environment containing the Office validator. 7z uses the native Rust backend; `msoffcrypto-tool` handles supported encrypted Office formats.
 
 ## Build and quality checks
 
@@ -112,17 +112,17 @@ Progress is committed in batches of 50,000 candidates. A crash can therefore rep
 
 ## Performance notes
 
-Candidate decoding reuses per-worker buffers, and all validators share the same bounded parallel executor. Archive data is streamed through a fixed-size buffer. qpdf and the optional Office backend are separate processes invoked for each candidate; this is a known throughput limitation. The tool reports measured candidate throughput instead of claiming a fixed performance level.
+Candidate decoding reuses per-worker buffers, and all validators share the same bounded parallel executor. Archive data is streamed through a fixed-size buffer. The qpdf PDF and 7z validators run in-process. The optional Office backend now reuses one persistent Python worker per executor thread and batch, reducing interpreter startup overhead; RAR still uses one unrar process per candidate. The tool reports measured candidate throughput instead of claiming a fixed performance level.
 
 ## Security and scope
 
-Passwords are sent to qpdf and the Office backend through standard input, never process command-line arguments. Candidate passwords are not written to checkpoints or JSON report files. The recovered password is printed only as the explicit final result (or included in `--json` output). Use this software only with hashes and files you own or are explicitly authorized to assess.
+Passwords are passed to native qpdf/7z APIs in-process. Office and RAR passwords are sent through standard input, never process command-line arguments. Candidate passwords are not written to checkpoints or JSON report files. The recovered password is printed only as the explicit final result (or included in `--json` output). Use this software only with hashes and files you own or are explicitly authorized to assess.
 
 ## Limitations
 
-- Hash mode supports direct, unsalted MD5 and SHA-family digests plus PBKDF2-HMAC-SHA1/SHA256/SHA512. bcrypt, scrypt, Argon2, PBKDF2 variants beyond these three, and other parameterized schemes are not implemented.
-- File format support depends on the validator and native libraries installed. ZIP and RAR-like archive encryption support varies by libarchive build; 7z requires the optional py7zr backend.
+- Hash mode supports direct MD5 and SHA-family digests, PBKDF2-HMAC-SHA1/SHA256/SHA512, bcrypt, scrypt, and Argon2 encoded hashes. Cost parameters for encoded password hashes are bounded to prevent untrusted inputs from requesting excessive resources.
+- File format support depends on the validator and native libraries installed. ZIP support depends on libarchive capabilities; RAR requires the `unrar` backend; 7z uses the native Rust AES-256 backend.
 - The Office backend is optional and depends on `msoffcrypto-tool` and its supported encryption schemes.
-- qpdf, 7z, and Office validators are external processes invoked per candidate; each process has a 120-second timeout. A timeout aborts the search and preserves its checkpoint. Process startup overhead can dominate small candidate validations.
+- The RAR validator uses one external process per candidate. Office validation reuses a persistent worker per executor thread and batch. Both have a 120-second per-candidate timeout. qpdf and 7z verification are in-process. An external-validator timeout aborts the search and preserves its checkpoint.
 - Archive formats and encryption methods are only supported when enabled by the linked libarchive build; a recognized but unreadable archive is rejected explicitly.
 - Keyspace cardinality is limited to `u128`.

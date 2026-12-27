@@ -104,9 +104,6 @@ impl Settings {
                 .target_hash
                 .as_deref()
                 .ok_or("hash mode requires a target digest")?;
-            if target.is_empty() || !target.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err("target hash must be a non-empty hexadecimal digest".into());
-            }
             let direct = matches!(
                 self.hash.algorithm.as_str(),
                 "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512"
@@ -115,8 +112,46 @@ impl Settings {
                 self.hash.algorithm.as_str(),
                 "pbkdf2-sha1" | "pbkdf2-sha256" | "pbkdf2-sha512"
             );
-            if !direct && !pbkdf2 {
-                return Err("unsupported hash algorithm; use md5, sha1, sha224, sha256, sha384, sha512, pbkdf2-sha1, pbkdf2-sha256 or pbkdf2-sha512".into());
+            let encoded_password_hash =
+                matches!(self.hash.algorithm.as_str(), "bcrypt" | "scrypt" | "argon2");
+            if !direct && !pbkdf2 && !encoded_password_hash {
+                return Err("unsupported hash algorithm; use md5, sha1, sha224, sha256, sha384, sha512, pbkdf2-sha1, pbkdf2-sha256, pbkdf2-sha512, bcrypt, scrypt or argon2".into());
+            }
+            if target.is_empty()
+                || target.len() > 512
+                || (direct || pbkdf2) && !target.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(
+                    "target hash must be a valid hexadecimal digest or encoded password hash"
+                        .into(),
+                );
+            }
+            if encoded_password_hash {
+                let expected_prefix = match self.hash.algorithm.as_str() {
+                    "bcrypt" => {
+                        target.starts_with("$2a$")
+                            || target.starts_with("$2b$")
+                            || target.starts_with("$2y$")
+                    }
+                    "scrypt" => target.starts_with("$scrypt$"),
+                    "argon2" => {
+                        target.starts_with("$argon2i$")
+                            || target.starts_with("$argon2d$")
+                            || target.starts_with("$argon2id$")
+                    }
+                    _ => false,
+                };
+                if !expected_prefix {
+                    return Err(format!(
+                        "target does not use the encoded format expected by {}",
+                        self.hash.algorithm
+                    ));
+                }
+                if self.hash.salt.is_some() || self.hash.rounds.is_some() {
+                    return Err(
+                        "--salt and --rounds are not used with encoded password hashes".into(),
+                    );
+                }
             }
             if pbkdf2 {
                 let salt = self
